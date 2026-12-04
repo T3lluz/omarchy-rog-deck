@@ -28,7 +28,8 @@ Room {
     icon: "gpu"
     tone: room.tone
     title: room.gpu ? room.info.label : "Graphics"
-    status: Model.graphicsState(room.gpu, room.status ? room.status.dgpu : "", null, room.next)
+    status: Model.graphicsState(room.gpu, room.status ? room.status.dgpu : "", room.status ? {
+      sleep: room.status.dgpuSleep, users: room.status.dgpuUsers, display: room.status.dgpuDisplay } : null, room.next)
     value: room.draw
     suffix: "W"
     figureDimmed: room.draw === null || room.draw === undefined

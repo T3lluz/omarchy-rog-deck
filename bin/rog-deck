@@ -430,13 +430,72 @@ def armoury_status(objects):
     return attrs
 
 
-def dgpu_status():
-    """Runtime PM state of the discrete GPU, read without waking it."""
-    for dev in glob.glob("/sys/bus/pci/devices/*"):
-        if read(dev + "/vendor") != "0x10de" or not (read(dev + "/class") or "").startswith("0x03"):
+def dgpu_status(mode=None):
+    """The discrete GPU's runtime PM state, read without waking it. While it
+    is awake in Hybrid, also why: whether the driver may power it down at
+    all, which programs hold it, and whether a screen hangs off it."""
+    dev = nvidia_device()
+    if dev is None:
+        return {"state": "absent", "path": None}
+    info = {"state": read(dev + "/power/runtime_status") or "unknown", "path": dev}
+    if info["state"] == "active" and mode == "hybrid":
+        info["sleep"] = dgpu_sleep(dev)
+        if info["sleep"] != "on":
+            info["driver"] = read("/sys/module/nvidia/version")
+        info["users"] = dgpu_users()
+        info["display"] = dgpu_display(dev)
+    return info
+
+
+def dgpu_sleep(dev):
+    """Whether the NVIDIA driver may power the card down when idle ("on"), or
+    has that switched off ("off"). The driver decides once, as it loads, so a
+    card stuck awake with "off" stays awake whatever runs. The 620.73 driver
+    on Linux 7.3 is one such case (fixed in 620.85.02). Read only while the
+    card is awake, so reading never wakes it."""
+    text = read("/proc/driver/nvidia/gpus/%s/power" % os.path.basename(dev))
+    match = re.search(r"^Runtime D3 status:\s*(.+)$", text or "", re.M)
+    if not match:
+        return None
+    value = match.group(1).strip()
+    return "on" if value.startswith("Enabled") else "unsupported" if value.startswith("Not") else "off"
+
+
+# The compositor keeps the NVIDIA GPU open to drive the screens wired to it
+# (the G14's HDMI port). Idle, that doesn't keep it awake.
+DGPU_EXPECTED = {"Hyprland", "nvidia-smi"}
+
+
+def dgpu_users():
+    """Names of the programs this user runs that hold the NVIDIA GPU open,
+    the compositor aside. In Hybrid that should only ever be games."""
+    names = set()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
             continue
-        return {"state": read(dev + "/power/runtime_status") or "unknown", "path": dev}
-    return {"state": "absent", "path": None}
+        fd_dir = "/proc/%s/fd" % pid
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd_dir + "/" + fd)
+            except OSError:
+                continue
+            if target.startswith("/dev/nvidia") and target[11:].isdigit():
+                name = read("/proc/%s/comm" % pid)
+                if name and name not in DGPU_EXPECTED:
+                    names.add(name)
+                break
+    return sorted(names)
+
+
+def dgpu_display(dev):
+    """Whether a screen is plugged into a port wired to the NVIDIA GPU, which
+    keeps it awake to drive it. sysfs gives the last detected state; reading
+    it doesn't probe the port."""
+    return any(read(conn) == "connected" for conn in glob.glob(dev + "/drm/card*/card*-*/status"))
 
 
 def sensors(dgpu):
@@ -452,16 +511,11 @@ def sensors(dgpu):
         watts["igpu"] = round(power / 1e6, 1) if power is not None else None
     # Only ask nvidia-smi while the card is already awake: querying a
     # suspended dGPU would wake it and cost battery.
-    if dgpu["state"] == "active" and shutil.which("nvidia-smi"):
-        out = run(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw",
-                   "--format=csv,noheader,nounits"], timeout=2)
-        if out:
-            parts = [p.strip() for p in out.splitlines()[0].split(",")]
-            try:
-                temps["gpu"], temps["gpuSource"] = float(parts[0]), "nvidia"
-                watts["dgpu"] = float(parts[1])
-            except (ValueError, IndexError):
-                pass
+    if dgpu["state"] == "active":
+        reading = nvidia_reading()
+        if reading:
+            temps["gpu"], temps["gpuSource"] = reading["temp"], "nvidia"
+            watts["dgpu"] = reading["watts"]
     if temps["gpu"] is None and amdgpu:
         value = read_int(amdgpu + "/temp1_input")
         if value is not None:
@@ -474,6 +528,42 @@ def sensors(dgpu):
             if label:
                 fans[label.replace("_fan", "")] = read_int("%s/fan%d_input" % (asus, n))
     return temps, watts, fans
+
+
+NVIDIA_READING = os.path.join(RUNTIME, "rog-deck", "nvidia.json")
+# Each nvidia-smi run is GPU work, which restarts the driver's idle check
+# (5 s, then a short flush). Asked on every 3 s poll while the panel was
+# open, it kept an idle card awake on its own. Asked at most every 15 s, the
+# card gets the gap it needs to fall asleep.
+NVIDIA_EVERY = 15
+
+
+def nvidia_reading():
+    """The awake NVIDIA GPU's temperature and draw, at most NVIDIA_EVERY old."""
+    try:
+        with open(NVIDIA_READING) as f:
+            cached = json.load(f)
+        if 0 <= time.time() - cached["at"] < NVIDIA_EVERY:
+            return cached
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if not shutil.which("nvidia-smi"):
+        return None
+    out = run(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw",
+               "--format=csv,noheader,nounits"], timeout=2)
+    try:
+        parts = [p.strip() for p in out.splitlines()[0].split(",")]
+        reading = {"at": time.time(), "temp": float(parts[0]), "watts": float(parts[1])}
+    except (AttributeError, ValueError, IndexError):
+        return None
+    try:
+        os.makedirs(os.path.dirname(NVIDIA_READING), exist_ok=True)
+        with open(NVIDIA_READING + ".tmp", "w") as f:
+            json.dump(reading, f)
+        os.replace(NVIDIA_READING + ".tmp", NVIDIA_READING)
+    except OSError:
+        pass
+    return reading
 
 
 def battery_status():
@@ -557,7 +647,8 @@ def status():
     objects = asusd_objects()
     platform = get_all(ROOT, "xyz.ljones.Platform")
     ppd = ppd_props()
-    dgpu = dgpu_status()
+    gpu = gpu_status()
+    dgpu = dgpu_status(gpu["mode"] if gpu else None)
     temps, watts, fans = sensors(dgpu)
     return {
         "version": manifest().get("version"),
@@ -570,13 +661,18 @@ def status():
         "anime": anime_status(objects),
         "armoury": armoury_status(objects),
         "dgpu": dgpu["state"],
+        "dgpuSleep": dgpu.get("sleep"),
+        "dgpuUsers": dgpu.get("users"),
+        "dgpuDisplay": dgpu.get("display"),
+        "dgpuDriver": dgpu.get("driver"),
+        "gamesOnly": games_only(gpu["next"]) if gpu else None,
         "temps": temps,
         "watts": watts,
         "fans": fans,
         "battery": battery_status(),
         "display": display_status(),
         "fnlock": fnlock_status(),
-        "gpu": gpu_status(),
+        "gpu": gpu,
         "power": power_status(),
         "saver": {"screen": screen_saving(ppd), "wifi": wifi_powersave()},
         "speed": speed_status(),
@@ -1292,6 +1388,7 @@ def gpu_set(target, restart=False):
     info = gpu_status()
     if info["next"] != target:
         fail("the switch to %s didn't take; the laptop will start in %s" % (target, info["next"]))
+    games_only(info["next"])
     print(json.dumps(info, separators=(",", ":")))
     if restart and info["restart"]:
         gpu_restart()
@@ -1302,6 +1399,113 @@ def gpu_restart():
     # inhibitor and makes the queued firmware writes on the way down.
     reboot = shutil.which("omarchy-system-reboot")
     act([reboot] if reboot else ["systemctl", "reboot"], timeout=30)
+
+
+# ---------------------------------------------------- games-only Hybrid
+
+# In Hybrid the AMD GPU runs everything and the NVIDIA GPU is for games. An
+# app that only lists the GPUs through Vulkan already opens the NVIDIA card,
+# which wakes it, and some pick it to draw on (Discord did, keeping it awake
+# all day). So the session hides NVIDIA's Vulkan driver from every program,
+# and the game launchers unset that again, so games launched from them get
+# the NVIDIA GPU as before. A login reads environment.d, so a change takes
+# hold at the next one; a GPU switch restarts anyway.
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+GAMES_ONLY_ENV = os.path.join(CONFIG_HOME, "environment.d", "60-rog-deck-games-only.conf")
+HIDE_NVIDIA = "VK_LOADER_DRIVERS_DISABLE"
+HIDE_NVIDIA_VALUE = "*nvidia*"
+GAMES_ONLY_TEXT = """\
+# Written by ROG Deck while the laptop runs in Hybrid or Integrated GPU mode.
+# Programs don't load NVIDIA's Vulkan driver, so they can't wake the NVIDIA
+# GPU. Game launchers (Steam, Heroic, Lutris, Epic) unset this, so their
+# games still get it. ROG Deck removes this file when you pick Dedicated.
+%s=%s
+""" % (HIDE_NVIDIA, HIDE_NVIDIA_VALUE)
+GAME_LAUNCHERS = ("steam.desktop", "heroic.desktop", "com.heroicgameslauncher.hgl.desktop",
+                  "net.lutris.Lutris.desktop", "lutris.desktop", "epic-games-launcher.desktop")
+# Marks a launcher entry ROG Deck copied from the system one, so it is
+# copied again when the package updates the original.
+LAUNCHER_SOURCE_KEY = "X-ROG-Deck-Source"
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def system_entry(desktop_id):
+    dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    for base in dirs.split(":"):
+        path = os.path.join(base, "applications", desktop_id)
+        if base and os.path.isfile(path):
+            return path
+    return None
+
+
+def launcher_text(text, source=None):
+    """A launcher entry whose every command unsets HIDE_NVIDIA first."""
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("Exec=") and HIDE_NVIDIA not in line:
+            line = "Exec=env -u %s %s" % (HIDE_NVIDIA, line[5:])
+        lines.append(line)
+        if source and line.strip() == "[Desktop Entry]":
+            lines.append("%s=%s" % (LAUNCHER_SOURCE_KEY, source))
+    return "\n".join(lines) + "\n"
+
+
+def exempt_launcher(desktop_id):
+    """Let a game launcher's games see the NVIDIA GPU: patch the user's own
+    entry for it in place, or put a patched copy of the system one in front."""
+    user = os.path.join(DATA_HOME, "applications", desktop_id)
+    source = system_entry(desktop_id)
+    try:
+        with open(user) as f:
+            text = f.read()
+    except OSError:
+        text = None
+    if text is not None:
+        copied = re.search(r"^%s=(.+)$" % LAUNCHER_SOURCE_KEY, text, re.M)
+        if copied and (not os.path.isfile(copied.group(1))
+                       or os.path.getmtime(copied.group(1)) > os.path.getmtime(user)):
+            # The package changed or dropped the original: copy it again, or
+            # take the copy away with it.
+            text = None
+            if not os.path.isfile(copied.group(1)):
+                os.remove(user)
+                return
+        elif HIDE_NVIDIA in text or not re.search(r"^Exec=", text, re.M):
+            return
+        else:
+            write_text(user, launcher_text(text))
+            return
+    if source is None:
+        return
+    with open(source) as f:
+        write_text(user, launcher_text(f.read(), source))
+
+
+def games_only(mode):
+    """Keep the session's Vulkan away from the NVIDIA GPU for the mode the
+    laptop runs or starts in next: on in Hybrid and Integrated, off in
+    Dedicated, where the NVIDIA GPU drives everything. Cheap when nothing
+    changed, so the status poll keeps it in step with a switch made
+    elsewhere. active: whether this session already started with it."""
+    want = mode in ("hybrid", "integrated")
+    try:
+        if want:
+            if read(GAMES_ONLY_ENV) != GAMES_ONLY_TEXT.strip():
+                write_text(GAMES_ONLY_ENV, GAMES_ONLY_TEXT)
+            for desktop_id in GAME_LAUNCHERS:
+                exempt_launcher(desktop_id)
+        elif os.path.exists(GAMES_ONLY_ENV):
+            os.remove(GAMES_ONLY_ENV)
+    except OSError:
+        pass
+    return {"set": want, "active": os.environ.get(HIDE_NVIDIA) == HIDE_NVIDIA_VALUE}
 
 
 def gpu(args):

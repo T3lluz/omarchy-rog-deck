@@ -158,7 +158,7 @@ function dgpuLabel(state) {
 // GPU modes, in tile order. bin/rog-deck lists the ones this laptop has.
 var GPU_MODES = [
   { value: "integrated", label: "Integrated", icon: "󰌪", pixel: "leaf", hint: "AMD only, NVIDIA powered off. Longest battery" },
-  { value: "hybrid", label: "Hybrid", icon: "󰢮", pixel: "gpu", hint: "AMD drives the screen, NVIDIA wakes for games" },
+  { value: "hybrid", label: "Hybrid", icon: "󰢮", pixel: "gpu", hint: "AMD runs everything, NVIDIA wakes only for games" },
   { value: "dedicated", label: "Dedicated", icon: "󰓅", pixel: "speed-fast", hint: "NVIDIA drives the screen directly (MUX). Lowest latency, most power" }
 ]
 
@@ -693,13 +693,20 @@ function fanFacts(status) {
 }
 
 // What the graphics room says: the NVIDIA GPU's state, or the mode waiting
-// on a restart.
-function graphicsState(gpu, dgpu, dgpuWatts, next) {
+// on a restart. why: what the backend found while the GPU is awake in
+// Hybrid ({ sleep, users, display }), so the line says what keeps it up.
+function graphicsState(gpu, dgpu, why, next) {
   // Short enough for half a row beside the figure: the mark over the figure
   // and the banner say the rest.
   if (gpu && next && next !== gpu.mode) return gpuModeInfo(next).label + " on restart"
   // Its draw is the room's figure, so the line leaves it out.
-  if (dgpu === "active") return "NVIDIA awake"
+  if (dgpu === "active") {
+    var users = why && why.users ? why.users : []
+    if (users.length) return "Awake for " + users[0] + (users.length > 1 ? " +" + (users.length - 1) : "")
+    if (why && why.display) return "Driving a screen"
+    if (why && why.sleep && why.sleep !== "on") return "NVIDIA can't sleep"
+    return "NVIDIA awake"
+  }
   if (dgpu === "suspended") return "NVIDIA asleep"
   if (dgpu === "absent") return "NVIDIA off"
   return ""
@@ -879,6 +886,41 @@ function gpuNotice(gpu, next) {
   if (!gpu || !next || next === gpu.mode) return null
   return { key: "gpu", tone: "accent", icon: "󰜉", text: "Restart to finish switching to " + gpuModeInfo(next).label + " GPU mode",
            action: "restart", actionLabel: "Restart" }
+}
+
+// The NVIDIA driver releases older than this one never power the GPU down on
+// Linux 7.3: they look its PCI config up from a kernel thread, which 7.3 gave
+// an empty root, and take the failure for a laptop without power-down.
+var NVIDIA_SLEEP_FIX = "620.85.02"
+
+function versionBefore(a, b) {
+  var x = String(a).split("."), y = String(b).split(".")
+  for (var i = 0; i < Math.max(x.length, y.length); i++) {
+    var p = parseInt(x[i] || "0", 10), q = parseInt(y[i] || "0", 10)
+    if (p !== q) return p < q
+  }
+  return false
+}
+
+// In Hybrid, a banner when the NVIDIA GPU can't do what Hybrid promises:
+// sleep unless a game runs. Either the driver has power-down switched off,
+// or this session started before ROG Deck kept other programs off it.
+// Null otherwise.
+function hybridNotice(status, next) {
+  var gpu = status && status.gpu
+  if (!gpu || gpu.mode !== "hybrid" || next !== "hybrid") return null
+  var sleep = status.dgpuSleep
+  if (status.dgpu === "active" && sleep && sleep !== "on" && !status.dgpuDisplay) {
+    var text = "The NVIDIA driver can't power the GPU down, so it stays awake with nothing running on it"
+    var driver = status.dgpuDriver
+    if (driver && versionBefore(driver, NVIDIA_SLEEP_FIX))
+      text = "NVIDIA " + driver + " can't power the GPU down on this kernel, so it idles awake. " + NVIDIA_SLEEP_FIX + " fixes it and comes with an Omarchy update"
+    return { key: "dgpu-sleep", tone: "urgent", icon: "󰢮", dismissable: true, text: text }
+  }
+  if (status.gamesOnly && status.gamesOnly.set && !status.gamesOnly.active)
+    return { key: "games-only", tone: "accent", icon: "󰢮", dismissable: true,
+             text: "Log out and back in to keep everything but games off the NVIDIA GPU" }
+  return null
 }
 
 // With Battery saver on, a banner while on battery with the NVIDIA GPU in

@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const Model = new Function(source + "\nreturn { parseStatus, normalizeProfile, profileInfo, profileChoices, steppedProfile, wheelSteps, fanConfirm, actionKind, SWATCHES, SWATCH_NAMES, heatLevels, heatOf, heat, temperature, watts, rpm, maxFan, dgpuLabel, gpuModes, gpuModeInfo, batteryLine, tooltip, defaultSettings, mergeSettings, cleanHex, auraEffects, nextAuraEffect, auraArgs, animeBuiltins, animeContent, refreshTarget, curveString, clampPoint, formatSeconds, barParts, BAR_STATS, PROFILES, GPU_MODES, FAN_PRESETS, ANIME_CONTENT, gpuConfirmText, gpuNotice, saverOverdrive, pptTriple, powerLimitWatts, limitCaption, limitApplied, batteryGpuNotice, powerHelperNotice, screenLevel, speedWanted, speedPlan, speedHint, pixelWatts, pixelTemp, batteryPixel, ROOM_TONES, roomTone, powerState, powerMark, batteryRoom, fanParts, fansState, graphicsState, displayState, keyboardState, animeRoom, heroPhrases, roomLine, roomForTab, hoverRows, MODEL_PIXELS, batteryFacts, fansLine, fanFacts, heatState, fanFigure }")()
+const Model = new Function(source + "\nreturn { parseStatus, normalizeProfile, profileInfo, profileChoices, steppedProfile, wheelSteps, fanConfirm, actionKind, SWATCHES, SWATCH_NAMES, heatLevels, heatOf, heat, temperature, watts, rpm, maxFan, dgpuLabel, gpuModes, gpuModeInfo, batteryLine, tooltip, defaultSettings, mergeSettings, cleanHex, auraEffects, nextAuraEffect, auraArgs, animeBuiltins, animeContent, refreshTarget, curveString, clampPoint, formatSeconds, barParts, BAR_STATS, PROFILES, GPU_MODES, FAN_PRESETS, ANIME_CONTENT, gpuConfirmText, gpuNotice, saverOverdrive, pptTriple, powerLimitWatts, limitCaption, limitApplied, batteryGpuNotice, powerHelperNotice, screenLevel, speedWanted, speedPlan, speedHint, pixelWatts, pixelTemp, batteryPixel, ROOM_TONES, roomTone, powerState, powerMark, batteryRoom, fanParts, fansState, graphicsState, hybridNotice, versionBefore, displayState, keyboardState, animeRoom, heroPhrases, roomLine, roomForTab, hoverRows, MODEL_PIXELS, batteryFacts, fansLine, fanFacts, heatState, fanFigure }")()
 
 // Trimmed from a real `bin/rog-deck status` on a GA402NV.
 const status = {
@@ -284,7 +284,13 @@ assert.deepStrictEqual(Model.fanFacts({ temps: { cpu: 88.4, gpu: null }, fans: {
 assert.strictEqual(Model.fansState(false, false), "Reading fan curves")
 
 // Graphics, display, keyboard, AniMe lines.
-assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", 12.3, "hybrid"), "NVIDIA awake", "its draw is the figure")
+assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", null, "hybrid"), "NVIDIA awake", "its draw is the figure")
+assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", { sleep: "on", users: ["discord-phoenix"] }, "hybrid"), "Awake for discord-phoenix")
+assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", { sleep: "off", users: ["wine64", "steam"] }, "hybrid"), "Awake for wine64 +1",
+  "a program holding it says more than the driver")
+assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", { sleep: "off", users: [], display: true }, "hybrid"), "Driving a screen")
+assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", { sleep: "off", users: [] }, "hybrid"), "NVIDIA can't sleep")
+assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "active", { sleep: "on", users: [] }, "hybrid"), "NVIDIA awake")
 assert.strictEqual(Model.graphicsState({ mode: "hybrid" }, "suspended", null, "integrated"), "Integrated on restart")
 assert.strictEqual(Model.displayState("auto", false, true), "Auto rate")
 assert.strictEqual(Model.displayState("auto", true, false), "Battery saver")
@@ -331,6 +337,21 @@ assert.strictEqual(Model.gpuConfirmText({ needsSetup: true }, "hybrid"), "Switch
 assert.strictEqual(Model.gpuNotice({ mode: "hybrid" }, "hybrid"), null)
 assert.strictEqual(Model.gpuNotice(null, "hybrid"), null)
 assert.strictEqual(Model.gpuNotice({ mode: "dedicated" }, "integrated").text, "Restart to finish switching to Integrated GPU mode")
+
+// Hybrid keeps the NVIDIA GPU for games: a banner when it can't.
+assert.ok(Model.versionBefore("620.73.04", "620.85.02"))
+assert.ok(!Model.versionBefore("620.85.02", "620.85.02"))
+assert.ok(!Model.versionBefore("625.10", "620.85.02"))
+const hybridAwake = { gpu: { mode: "hybrid" }, dgpu: "active", dgpuSleep: "off", dgpuDriver: "620.73.04", gamesOnly: { set: true, active: true } }
+assert.strictEqual(Model.hybridNotice(hybridAwake, "hybrid").text,
+  "NVIDIA 620.73.04 can't power the GPU down on this kernel, so it idles awake. 620.85.02 fixes it and comes with an Omarchy update")
+assert.strictEqual(Model.hybridNotice(Object.assign({}, hybridAwake, { dgpuDriver: "630.1" }), "hybrid").text,
+  "The NVIDIA driver can't power the GPU down, so it stays awake with nothing running on it", "a later driver gets no promise")
+assert.strictEqual(Model.hybridNotice(Object.assign({}, hybridAwake, { dgpuDisplay: true }), "hybrid"), null, "a screen on its port keeps it awake anyway")
+assert.strictEqual(Model.hybridNotice(Object.assign({}, hybridAwake, { dgpuSleep: "on" }), "hybrid"), null)
+assert.strictEqual(Model.hybridNotice(hybridAwake, "dedicated"), null, "the restart banner covers a pending switch")
+assert.strictEqual(Model.hybridNotice({ gpu: { mode: "hybrid" }, dgpu: "suspended", gamesOnly: { set: true, active: false } }, "hybrid").key, "games-only")
+assert.strictEqual(Model.hybridNotice({ gpu: { mode: "dedicated" }, dgpu: "active", dgpuSleep: "off", gamesOnly: { set: false, active: false } }, "dedicated"), null)
 
 // Battery saver and panel overdrive
 assert.deepStrictEqual(Model.saverOverdrive(true, 1, null), { set: 0, remember: 1 })

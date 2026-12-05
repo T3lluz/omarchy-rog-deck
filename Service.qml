@@ -548,8 +548,6 @@ Item {
     var gpuNext = gpu ? String(pick("gpu.next", gpu.next)) : ""
     var gpuNotice = Model.gpuNotice(gpu, gpuNext)
     if (gpuNotice) list.push(gpuNotice)
-    var hybrid = Model.hybridNotice(status, gpuNext)
-    if (hybrid) list.push(hybrid)
     var batteryGpu = Model.batteryGpuNotice(gpu, gpuNext, UPower.onBattery, settingsLoaded && settings.saver.enabled)
     if (batteryGpu) list.push(batteryGpu)
     // Full speed is on by default, so it only asks for a helper that is

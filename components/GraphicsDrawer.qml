@@ -2,8 +2,8 @@ import QtQuick
 import qs.Commons
 import "../Model.js" as Model
 
-// The graphics room opened: the GPU modes this laptop has, one click each
-// (a switch restarts the laptop, after a prompt), and the bar switches.
+// The graphics room opened: what the GPU mode does, where to switch it
+// (Omarchy's menu owns that), and the bar switches.
 Column {
   id: drawer
 
@@ -18,25 +18,15 @@ Column {
   width: parent ? parent.width : 0
   spacing: Style.space(10)
 
-  ChoiceRow {
-    host: drawer.host
-    visible: !!drawer.gpu
-    tone: drawer.tone
-    options: Model.gpuModes(drawer.gpu).map(function(m) { return { value: m.value, label: m.label, pixel: m.pixel, hint: m.hint } })
-    value: drawer.next
-    onPicked: function(v) { drawer.host.askGpuMode(v) }
-  }
-
   Caption {
     width: parent.width
     visible: !!drawer.gpu
     text: {
       if (!drawer.gpu) return ""
-      if (drawer.pending) return "Starts in " + Model.gpuModeInfo(drawer.next).label + " mode after the next restart. Pick " + Model.gpuModeInfo(drawer.gpu.mode).label + " to cancel."
-      var line = Model.gpuModeInfo(drawer.next).hint + ". Switching restarts the laptop."
-      if (drawer.gpu.needsSetup && drawer.gpu.modes.indexOf("integrated") !== -1)
-        line += " Integrated installs supergfxctl the first time, which asks for your password."
-      return line
+      var line = drawer.pending
+        ? "Starts in " + Model.gpuModeInfo(drawer.next).label + " mode after the next restart."
+        : Model.gpuModeInfo(drawer.gpu.mode).hint + "."
+      return line + " Switch GPU modes from the Omarchy menu: Trigger, Hardware."
     }
     foreground: drawer.host.fg
     fontFamily: drawer.host.fontFamily

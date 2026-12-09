@@ -45,8 +45,6 @@ Item {
   // A room or page an IPC call asked the panel to open on: a room's key,
   // "settings" or "fans-curve". The panel takes it and clears it.
   property string requestedRoom: ""
-  // GPU mode waiting on the panel's restart prompt, or "".
-  property string gpuAsk: ""
 
   // Updates go through bin/plugin-update, the same as Batteries' and Server
   // Dashboard's; the System tab's About section and the banner read it.
@@ -516,25 +514,6 @@ Item {
     run(["fnlock", on ? "on" : "off"])
   }
 
-  // GPU ------------------------------------------------------------------
-
-  // Queue a GPU mode for the next boot. With `restart`, reboot once it is
-  // queued; the panel asks before passing that.
-  function setGpuMode(mode, restart) {
-    setOptimistic("gpu.next", mode)
-    run(["gpu", "set", mode].concat(restart ? ["--restart"] : []))
-  }
-
-  // A switch only takes hold on restart, so the panel asks first. Picking the
-  // mode that is already running just cancels a pending switch.
-  function askGpuMode(mode) {
-    var gpu = status ? status.gpu : null
-    if (!gpu || gpu.modes.indexOf(mode) === -1) return false
-    if (mode === gpu.mode) setGpuMode(mode, false)
-    else gpuAsk = mode
-    return true
-  }
-
   // Updates and banners --------------------------------------------------
 
   function checkUpdates() { updaterItem.checkNow() }
@@ -544,12 +523,6 @@ Item {
   readonly property var notices: {
     var list = []
     if (lastError) list.push({ key: "error", tone: "urgent", icon: "󰀦", text: lastError, dismissable: true })
-    var gpu = status ? status.gpu : null
-    var gpuNext = gpu ? String(pick("gpu.next", gpu.next)) : ""
-    var gpuNotice = Model.gpuNotice(gpu, gpuNext)
-    if (gpuNotice) list.push(gpuNotice)
-    var batteryGpu = Model.batteryGpuNotice(gpu, gpuNext, UPower.onBattery, settingsLoaded && settings.saver.enabled)
-    if (batteryGpu) list.push(batteryGpu)
     // Full speed is on by default, so it only asks for a helper that is
     // already there and out of date, never for a first install. It needs no
     // CPU limit table, so it asks on any model.
@@ -846,15 +819,6 @@ Item {
       var key = Model.roomForTab(name)
       if (key === null) return "unknown"
       root.requestedRoom = key
-      if (root.shell) root.shell.summon(root.pluginId, "{}")
-      return "ok"
-    }
-    // Switch GPU mode: integrated, hybrid or dedicated. Opens the panel to
-    // confirm the restart when one is needed.
-    function gpu(mode: string): string {
-      if (!root.askGpuMode(mode)) return "unknown"
-      if (root.gpuAsk === "") return "ok"
-      root.requestedRoom = "graphics"
       if (root.shell) root.shell.summon(root.pluginId, "{}")
       return "ok"
     }

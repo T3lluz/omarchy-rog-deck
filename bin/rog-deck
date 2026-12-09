@@ -4,11 +4,10 @@
 Everything goes through interfaces a normal user may touch: asusd on the
 system bus, power-profiles-daemon (via omarchy-powerprofiles-set), logind
 (brightnessctl), sysfs reads and hyprctl. FN-lock calls the user's own
-`fnlock` tool, which carries its own sudoers rule. The root steps go through
-pkexec: Integrated GPU mode (installing supergfxctl the first time and
-writing /etc/supergfxd.conf), and installing the power helper
-(bin/rog-deck-power) that sets CPU power limits, Wi-Fi power save and the
-CPU's energy preference.
+`fnlock` tool, which carries its own sudoers rule. The one root step goes
+through pkexec: installing the power helper (bin/rog-deck-power) that sets
+CPU power limits, Wi-Fi power save and the CPU's energy preference. GPU
+modes are Omarchy's (omarchy-device-gpu-hybrid); ROG Deck only reads them.
 
   rog-deck status                          one JSON snapshot of everything the panel shows
   rog-deck profile <name|next|prev>        set the power mode for the current power source
@@ -41,9 +40,7 @@ CPU's energy preference.
   rog-deck speed on                        full speed in Balanced on the charger: the CPU's performance energy preference
   rog-deck speed off                       hand it back to power-profiles-daemon's value
 
-  rog-deck gpu                             JSON: running mode, mode after restart, choices
-  rog-deck gpu set <integrated|hybrid|dedicated> [--restart]
-  rog-deck gpu restart                     apply a pending GPU switch and reboot
+  rog-deck gpu                             JSON: running mode, mode after restart
 
   rog-deck fans                           JSON: every mode's curves
   rog-deck fans set <mode> <cpu|gpu|both> <t:p,...>   8 points, p in percent; turns custom on
@@ -78,49 +75,6 @@ KBD_IDLE_FILE = os.path.join(RUNTIME, "rog-deck", "kbd-idle")
 OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
 
 SUPERGFXD_CONF = "/etc/supergfxd.conf"
-SUPERGFXD_DELAY = "/etc/systemd/system/supergfxd.service.d/delay-start.conf"
-FORCE_IGPU_HOOK = "/usr/lib/systemd/system-sleep/force-igpu"
-GPU_MODES = ("integrated", "hybrid", "dedicated")
-# Run as root through pkexec; $1 is Integrated or Hybrid, $2 OMARCHY_PATH.
-# Mirrors omarchy-toggle-hybrid-gpu, including installing supergfxctl the
-# first time: Integrated needs supergfxd to start late (it can freeze boot
-# otherwise) and a sleep hook that turns the dGPU back off after resume,
-# since the G14 wakes up in Hybrid.
-#
-# Integrated is supergfxd's job rather than the firmware dgpu_disable flag:
-# asusd can only write that flag at shutdown, and by then nvidia_drm (loaded
-# from the initramfs) holds the card, so the write fails with EIO and the
-# laptop comes back up in Hybrid.
-SUPERGFXD_SCRIPT = r"""
-set -e
-conf=/etc/supergfxd.conf
-if [ ! -x /usr/bin/supergfxctl ]; then
-  pacman -S --needed --noconfirm supergfxctl
-fi
-if [ ! -f "$conf" ]; then
-  cat > "$conf" <<'CONF'
-{
-  "mode": "Hybrid",
-  "vfio_enable": true,
-  "vfio_save": false,
-  "always_reboot": false,
-  "no_logind": false,
-  "logout_timeout_s": 180,
-  "hotplug_type": "None"
-}
-CONF
-fi
-systemctl enable supergfxd.service >/dev/null 2>&1 || true
-if [ "$1" = Integrated ]; then
-  install -D -m 0644 "$2/default/systemd/system/supergfxd.service.d/delay-start.conf" %s
-  install -D -m 0755 "$2/default/systemd/system-sleep/force-igpu" %s
-  sed -i -e 's/"mode": "[^"]*"/"mode": "Integrated"/' -e 's/"vfio_enable": false/"vfio_enable": true/' "$conf"
-else
-  sed -i 's/"mode": "[^"]*"/"mode": "Hybrid"/' "$conf"
-  rm -f %s %s
-fi
-""" % (SUPERGFXD_DELAY, FORCE_IGPU_HOOK, SUPERGFXD_DELAY, FORCE_IGPU_HOOK)
-
 POWER_HELPER = "/usr/local/libexec/rog-deck-power"
 POWER_RULE = "/etc/polkit-1/rules.d/49-rog-deck-power.rules"
 POWER_STATE = "/run/rog-deck-power.json"
@@ -1209,112 +1163,24 @@ def gpu_status():
     if nvidia_device() is None and mux is None and disable is None:
         return None
     gfx = supergfx_mode()
-    modes = []
-    # supergfxd does Integrated. Without it, the first switch installs it,
-    # which needs pacman.
-    if gfx is not None or shutil.which("pacman"):
-        modes.append("integrated")
-    modes.append("hybrid")
-    if mux is not None:
-        modes.append("dedicated")
     mux_next = mux if mux_queued is None else mux_queued
     if mux_next == 0:
         upcoming = "dedicated"
     # A dgpu_disable=1 that is only queued is left out: asusd's shutdown
-    # write of it fails while the NVIDIA driver is loaded (see SUPERGFXD_SCRIPT).
+    # write of it fails while the NVIDIA driver is loaded.
     elif gfx == "Integrated" or (disable == 1 and disable_queued != 0):
         upcoming = "integrated"
     else:
         upcoming = "hybrid"
     running = running_gpu_mode()
-    return {"mode": running, "next": upcoming, "modes": modes, "restart": running != upcoming,
-            "needsSetup": gfx is None}
-
-
-def write_supergfxd(mode):
-    if mode == "Integrated":
-        for source in ("systemd/system/supergfxd.service.d/delay-start.conf", "systemd/system-sleep/force-igpu"):
-            source = os.path.join(OMARCHY_PATH, "default", source)
-            if not os.path.exists(source):
-                fail("Omarchy's %s is missing; can't set up Integrated mode safely" % source)
-    try:
-        # Long enough for the password prompt plus a first supergfxctl download.
-        out = subprocess.run(["pkexec", "/bin/sh", "-c", SUPERGFXD_SCRIPT, "rog-deck-gpu", mode, OMARCHY_PATH],
-                             capture_output=True, text=True, timeout=600)
-    except FileNotFoundError:
-        fail("pkexec is not installed")
-    except subprocess.TimeoutExpired:
-        fail("timed out waiting for the password prompt")
-    if out.returncode in (126, 127):
-        fail("GPU switch cancelled: no permission to change %s" % SUPERGFXD_CONF)
-    if out.returncode != 0:
-        detail = (out.stderr or out.stdout).strip().splitlines()
-        fail("could not update %s: %s" % (SUPERGFXD_CONF, detail[-1] if detail else "exit %d" % out.returncode))
-
-
-def gpu_set(target, restart=False):
-    info = gpu_status()
-    if not info:
-        fail("this laptop has no switchable GPU")
-    if target not in info["modes"]:
-        fail("%s mode is not available here (choices: %s)" % (target, ", ".join(info["modes"])))
-    mux, mux_queued = armoury_attr("gpu_mux_mode")
-    disable, disable_queued = armoury_attr("dgpu_disable")
-
-    # 1. supergfxd decides Integrated vs Hybrid at boot while the MUX is on
-    # Hybrid. Integrated sets it up if it isn't yet.
-    gfx = supergfx_mode()
-    if gfx is not None or target == "integrated":
-        want = "Integrated" if target == "integrated" else "Hybrid"
-        helpers = [os.path.exists(p) for p in (SUPERGFXD_DELAY, FORCE_IGPU_HOOK)]
-        settled = all(helpers) if target == "integrated" else not any(helpers)
-        if gfx != want or not settled:
-            write_supergfxd(want)
-
-    # 2. A firmware-disabled dGPU has to come back before Hybrid or Dedicated.
-    # A queued dgpu_disable=1 (from an older ROG Deck) is cancelled for every
-    # mode: asusd can't apply it at shutdown, and trying stalls it for 30 s.
-    if disable is not None:
-        if target == "dedicated" and disable == 1:
-            # The kernel refuses the MUX switch while dgpu_disable is still 1,
-            # and asusd's shutdown queue doesn't promise the order of writes.
-            fail("the dGPU is switched off in firmware: switch to Hybrid and restart first")
-        disable_next = disable if disable_queued is None else disable_queued
-        if disable_next == 1 and (target != "integrated" or disable_queued == 1):
-            act(["asusctl", "armoury", "set", "dgpu_disable", "0"])
-
-    # 3. The MUX: 0 hands the panel to the dGPU, 1 to the iGPU.
-    if mux is not None:
-        want_mux = 0 if target == "dedicated" else 1
-        if (mux if mux_queued is None else mux_queued) != want_mux:
-            act(["asusctl", "armoury", "set", "gpu_mux_mode", str(want_mux)])
-
-    info = gpu_status()
-    if info["next"] != target:
-        fail("the switch to %s didn't take; the laptop will start in %s" % (target, info["next"]))
-    print(json.dumps(info, separators=(",", ":")))
-    if restart and info["restart"]:
-        gpu_restart()
-
-
-def gpu_restart():
-    # Nothing to write here: asusd's asus-shutdown helper holds a shutdown
-    # inhibitor and makes the queued firmware writes on the way down.
-    reboot = shutil.which("omarchy-system-reboot")
-    act([reboot] if reboot else ["systemctl", "reboot"], timeout=30)
+    return {"mode": running, "next": upcoming, "restart": running != upcoming}
 
 
 def gpu(args):
-    if not args:
-        print(json.dumps(gpu_status(), separators=(",", ":")))
-    elif args[0] == "set" and len(args) in (2, 3) and args[1] in GPU_MODES:
-        if len(args) == 3 and args[2] != "--restart":
-            fail("unexpected argument: " + args[2])
-        gpu_set(args[1], restart=len(args) == 3)
-    elif args == ["restart"]:
-        gpu_restart()
-    else:
-        fail("gpu | gpu set <%s> [--restart] | gpu restart" % "|".join(GPU_MODES))
+    # Read only: switching is Omarchy's job (omarchy-device-gpu-hybrid).
+    if args:
+        fail("gpu takes no arguments; switch GPU modes from the Omarchy menu")
+    print(json.dumps(gpu_status(), separators=(",", ":")))
 
 
 # ------------------------------------------------------------------ fans

@@ -5,7 +5,7 @@ import "../Model.js" as Model
 // The GPU mode and what the NVIDIA GPU is doing, with its draw in the block
 // face while it is awake (it is never woken to read it; its temperature is
 // in the CPU and GPU room). Asleep or off, the figure is a dash. Its drawer
-// (GraphicsDrawer) says where to switch it: Omarchy's menu owns that.
+// (GraphicsDrawer) switches the mode.
 Room {
   id: room
 

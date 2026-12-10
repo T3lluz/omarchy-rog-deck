@@ -33,7 +33,7 @@ Column {
       title: "ROG Deck"
       line: page.host.heroLine
       lineKey: page.host.heroKey
-      lineColor: (page.host.status && !page.host.ready) ? page.host.lowTone : page.host.quiet(page.host.fg, 0.25)
+      lineColor: page.host.gpuAsk !== "" || (page.host.status && !page.host.ready) ? page.host.lowTone : page.host.quiet(page.host.fg, 0.25)
 
       PixelButton {
         icon: "settings-cog"

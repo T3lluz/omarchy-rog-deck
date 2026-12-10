@@ -6,8 +6,9 @@ system bus, power-profiles-daemon (via omarchy-powerprofiles-set), logind
 (brightnessctl), sysfs reads and hyprctl. FN-lock calls the user's own
 `fnlock` tool, which carries its own sudoers rule. The one root step goes
 through pkexec: installing the power helper (bin/rog-deck-power) that sets
-CPU power limits, Wi-Fi power save and the CPU's energy preference. GPU
-modes are Omarchy's (omarchy-device-gpu-hybrid); ROG Deck only reads them.
+CPU power limits, Wi-Fi power save and the CPU's energy preference. The GPU
+switch is asusd's own MUX setting (Hybrid or Dedicated, on the next boot);
+Integrated mode stays Omarchy's (omarchy-device-gpu-hybrid).
 
   rog-deck status                          one JSON snapshot of everything the panel shows
   rog-deck profile <name|next|prev>        set the power mode for the current power source
@@ -40,7 +41,9 @@ modes are Omarchy's (omarchy-device-gpu-hybrid); ROG Deck only reads them.
   rog-deck speed on                        full speed in Balanced on the charger: the CPU's performance energy preference
   rog-deck speed off                       hand it back to power-profiles-daemon's value
 
-  rog-deck gpu                             JSON: running mode, mode after restart
+  rog-deck gpu                             JSON: running mode, mode after restart, choices
+  rog-deck gpu set <hybrid|dedicated> [--restart]
+  rog-deck gpu restart                     apply a pending GPU switch and reboot
 
   rog-deck fans                           JSON: every mode's curves
   rog-deck fans set <mode> <cpu|gpu|both> <t:p,...>   8 points, p in percent; turns custom on
@@ -75,6 +78,13 @@ KBD_IDLE_FILE = os.path.join(RUNTIME, "rog-deck", "kbd-idle")
 OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
 
 SUPERGFXD_CONF = "/etc/supergfxd.conf"
+# What ROG Deck switches between: the firmware MUX, through asusd. Integrated
+# is not here on purpose. It is supergfxd unloading the NVIDIA driver at boot,
+# which raced Hyprland and froze boots here (ROG Deck 1.2.1); Omarchy's menu
+# owns it. The MUX never unloads a driver: the firmware picks which GPU drives
+# the panel when the laptop starts, and asusd writes the choice on shutdown.
+GPU_MODES = ("hybrid", "dedicated")
+
 POWER_HELPER = "/usr/local/libexec/rog-deck-power"
 POWER_RULE = "/etc/polkit-1/rules.d/49-rog-deck-power.rules"
 POWER_STATE = "/run/rog-deck-power.json"
@@ -1166,6 +1176,7 @@ def gpu_status():
     mux_next = mux if mux_queued is None else mux_queued
     if mux_next == 0:
         upcoming = "dedicated"
+    # Integrated comes from Omarchy's menu (supergfxd) or the firmware flag.
     # A dgpu_disable=1 that is only queued is left out: asusd's shutdown
     # write of it fails while the NVIDIA driver is loaded.
     elif gfx == "Integrated" or (disable == 1 and disable_queued != 0):
@@ -1173,14 +1184,64 @@ def gpu_status():
     else:
         upcoming = "hybrid"
     running = running_gpu_mode()
-    return {"mode": running, "next": upcoming, "restart": running != upcoming}
+    # The switch is offered only where the MUX exists and Integrated is out
+    # of the way: from Integrated, Omarchy's menu brings the laptop back to
+    # Hybrid first, and that is a reboot of its own.
+    modes = list(GPU_MODES) if mux is not None and "integrated" not in (running, upcoming) else []
+    return {"mode": running, "next": upcoming, "modes": modes, "restart": running != upcoming}
+
+
+def gpu_set(target, restart=False):
+    info = gpu_status()
+    if not info:
+        fail("this laptop has no switchable GPU")
+    if target not in info["modes"]:
+        if "integrated" in (info["mode"], info["next"]):
+            fail("Integrated mode is on: switch back to Hybrid from the Omarchy menu (Trigger, Hardware) first")
+        fail("%s mode is not available here" % target)
+    mux, mux_queued = armoury_attr("gpu_mux_mode")
+    # The MUX through asusd, the same as `asusctl armoury set gpu_mux_mode`:
+    # 0 hands the panel to the NVIDIA GPU, 1 to the AMD one. asusd queues it
+    # and the firmware takes it on the next boot. Picking the mode already
+    # running cancels a queued switch.
+    want_mux = 0 if target == "dedicated" else 1
+    if (mux if mux_queued is None else mux_queued) != want_mux:
+        act(["asusctl", "armoury", "set", "gpu_mux_mode", str(want_mux)])
+
+    info = gpu_status()
+    if info["next"] != target:
+        fail("the switch to %s didn't take; the laptop will start in %s" % (target, info["next"]))
+    print(json.dumps(info, separators=(",", ":")))
+    if restart and info["restart"]:
+        gpu_restart()
+
+
+def gpu_restart():
+    # Nothing to write here: asusd's shutdown helper holds an inhibitor and
+    # makes the queued firmware write on the way down. Omarchy's own reboot,
+    # as its GPU switch uses, closes the session cleanly first.
+    # It closes the windows first, which can outlast any timeout here, so it
+    # runs on its own.
+    omarchy = os.path.join(OMARCHY_PATH, "bin", "omarchy-system")
+    cmd = [omarchy, "reboot"] if os.access(omarchy, os.X_OK) else ["systemctl", "reboot"]
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as error:
+        fail("could not restart: %s" % error)
 
 
 def gpu(args):
-    # Read only: switching is Omarchy's job (omarchy-device-gpu-hybrid).
-    if args:
-        fail("gpu takes no arguments; switch GPU modes from the Omarchy menu")
-    print(json.dumps(gpu_status(), separators=(",", ":")))
+    if not args:
+        print(json.dumps(gpu_status(), separators=(",", ":")))
+    elif args[0] == "set" and len(args) in (2, 3) and args[1] in GPU_MODES:
+        if len(args) == 3 and args[2] != "--restart":
+            fail("unexpected argument: " + args[2])
+        gpu_set(args[1], restart=len(args) == 3)
+    elif args == ["restart"]:
+        gpu_restart()
+    else:
+        fail("gpu | gpu set <%s> [--restart] | gpu restart" % "|".join(GPU_MODES))
 
 
 # ------------------------------------------------------------------ fans

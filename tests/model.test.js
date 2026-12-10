@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const Model = new Function(source + "\nreturn { parseStatus, normalizeProfile, profileInfo, profileChoices, steppedProfile, wheelSteps, fanConfirm, actionKind, SWATCHES, SWATCH_NAMES, heatLevels, heatOf, heat, temperature, watts, rpm, maxFan, dgpuLabel, gpuModeInfo, batteryLine, tooltip, defaultSettings, mergeSettings, cleanHex, auraEffects, nextAuraEffect, auraArgs, animeBuiltins, animeContent, refreshTarget, curveString, clampPoint, formatSeconds, barParts, BAR_STATS, PROFILES, GPU_MODES, FAN_PRESETS, ANIME_CONTENT, saverOverdrive, pptTriple, powerLimitWatts, limitCaption, limitApplied, powerHelperNotice, screenLevel, speedWanted, speedPlan, speedHint, pixelWatts, pixelTemp, batteryPixel, ROOM_TONES, roomTone, powerState, powerMark, batteryRoom, fanParts, fansState, graphicsState, displayState, keyboardState, animeRoom, heroPhrases, roomLine, roomForTab, hoverRows, MODEL_PIXELS, batteryFacts, fansLine, fanFacts, heatState, fanFigure }")()
+const Model = new Function(source + "\nreturn { parseStatus, normalizeProfile, profileInfo, profileChoices, steppedProfile, wheelSteps, fanConfirm, actionKind, SWATCHES, SWATCH_NAMES, heatLevels, heatOf, heat, temperature, watts, rpm, maxFan, dgpuLabel, gpuModes, gpuModeInfo, batteryLine, tooltip, defaultSettings, mergeSettings, cleanHex, auraEffects, nextAuraEffect, auraArgs, animeBuiltins, animeContent, refreshTarget, curveString, clampPoint, formatSeconds, barParts, BAR_STATS, PROFILES, GPU_MODES, FAN_PRESETS, ANIME_CONTENT, gpuConfirmText, gpuNotice, saverOverdrive, pptTriple, powerLimitWatts, limitCaption, limitApplied, batteryGpuNotice, powerHelperNotice, screenLevel, speedWanted, speedPlan, speedHint, pixelWatts, pixelTemp, batteryPixel, ROOM_TONES, roomTone, powerState, powerMark, batteryRoom, fanParts, fansState, graphicsState, displayState, keyboardState, animeRoom, heroPhrases, roomLine, roomForTab, hoverRows, MODEL_PIXELS, batteryFacts, fansLine, fanFacts, heatState, fanFigure }")()
 
 // Trimmed from a real `bin/rog-deck status` on a GA402NV.
 const status = {
@@ -109,7 +109,9 @@ assert.strictEqual(Model.batteryLine(status.battery, true), "76% +44 W")
 assert.strictEqual(Model.batteryLine(status.battery, false), "76% −44 W")
 assert.strictEqual(Model.batteryLine(null, true), "")
 
-// GPU mode names
+// GPU modes keep tile order and drop what the laptop lacks
+assert.deepStrictEqual(Model.gpuModes({ modes: ["dedicated", "hybrid"] }).map(m => m.value), ["hybrid", "dedicated"])
+assert.deepStrictEqual(Model.gpuModes(null), [])
 assert.strictEqual(Model.gpuModeInfo("dedicated").label, "Dedicated")
 assert.strictEqual(Model.gpuModeInfo("vfio").label, "Vfio")
 
@@ -322,6 +324,16 @@ for (const s of Model.BAR_STATS) assert.ok(s.icon && s.label.length <= 14, s.key
 assert.strictEqual(Model.defaultSettings().updates.autoCheck, true)
 assert.strictEqual(Model.mergeSettings('{"updates":{"autoCheck":false}}').updates.autoCheck, false)
 
+// GPU switch prompt and the restart banner
+assert.strictEqual(Model.gpuConfirmText({}, "dedicated"), "Switch to Dedicated GPU mode? The laptop then restarts, closing open windows.")
+assert.strictEqual(Model.gpuConfirmText({}, "hybrid"), "Switch to Hybrid GPU mode? The laptop then restarts, closing open windows.")
+assert.strictEqual(Model.gpuNotice({ mode: "hybrid" }, "hybrid"), null)
+assert.strictEqual(Model.gpuNotice(null, "hybrid"), null)
+assert.strictEqual(Model.gpuNotice({ mode: "hybrid" }, "dedicated").text, "Restart to finish switching to Dedicated GPU mode")
+// Integrated is Omarchy's: never offered as a pick, but still named.
+assert.deepStrictEqual(Model.gpuModes({ modes: ["hybrid", "dedicated"] }).map(m => m.value), ["hybrid", "dedicated"])
+assert.strictEqual(Model.gpuModeInfo("integrated").label, "Integrated")
+
 // Battery saver and panel overdrive
 assert.deepStrictEqual(Model.saverOverdrive(true, 1, null), { set: 0, remember: 1 })
 assert.deepStrictEqual(Model.saverOverdrive(true, 0, 1), { set: null })
@@ -370,6 +382,14 @@ assert.strictEqual(Model.limitApplied({ spl: 15, sppt: 25, fppt: 35, ac: true },
 assert.strictEqual(Model.limitApplied(null, { spl: 15, sppt: 25, fppt: 35 }, false), false)
 
 // Battery banners
+// On battery in Dedicated, the saver points at Hybrid, where the NVIDIA GPU can sleep.
+const dedicated = { mode: "dedicated", modes: ["hybrid", "dedicated"] }
+assert.strictEqual(Model.batteryGpuNotice(dedicated, "dedicated", true, true).action, "hybrid")
+assert.strictEqual(Model.batteryGpuNotice(dedicated, "hybrid", true, true), null, "already switching back")
+assert.strictEqual(Model.batteryGpuNotice(dedicated, "dedicated", false, true), null)
+assert.strictEqual(Model.batteryGpuNotice(dedicated, "dedicated", true, false), null)
+assert.strictEqual(Model.batteryGpuNotice({ mode: "hybrid", modes: ["hybrid", "dedicated"] }, "hybrid", true, true), null)
+assert.strictEqual(Model.batteryGpuNotice({ mode: "integrated", modes: [] }, "integrated", true, true), null)
 assert.strictEqual(Model.powerHelperNotice({ supported: true, helper: "missing" }, true).action, "power-setup")
 assert.ok(Model.powerHelperNotice({ supported: true, helper: "outdated" }, true).text.indexOf("update") !== -1)
 assert.strictEqual(Model.powerHelperNotice({ supported: true, helper: "ok" }, true), null)

@@ -155,13 +155,19 @@ function dgpuLabel(state) {
   return state || "—"
 }
 
-// GPU modes, for their names. Switching them is Omarchy's job
-// (omarchy-device-gpu-hybrid); ROG Deck only shows the one in use.
+// GPU modes, in tile order. bin/rog-deck lists the ones ROG Deck switches
+// here (Hybrid and Dedicated, the firmware MUX); Integrated is named for the
+// room's state line only, since Omarchy's menu owns that mode.
 var GPU_MODES = [
   { value: "integrated", label: "Integrated", icon: "󰌪", pixel: "leaf", hint: "AMD only, NVIDIA powered off. Longest battery" },
   { value: "hybrid", label: "Hybrid", icon: "󰢮", pixel: "gpu", hint: "AMD drives the screen, NVIDIA wakes for games" },
   { value: "dedicated", label: "Dedicated", icon: "󰓅", pixel: "speed-fast", hint: "NVIDIA drives the screen directly (MUX). Lowest latency, most power" }
 ]
+
+function gpuModes(gpu) {
+  var available = gpu && gpu.modes ? gpu.modes : []
+  return GPU_MODES.filter(function(m) { return available.indexOf(m.value) !== -1 })
+}
 
 function gpuModeInfo(value) {
   for (var i = 0; i < GPU_MODES.length; i++)
@@ -779,7 +785,7 @@ function roomLine(room, profile) {
   if (room === "battery") return "Where charging stops, and Battery saver"
   if (room === "fans") return "Fan curves follow the mode, " + profileInfo(profile).label + " now"
   if (room === "display") return "The refresh rate and the panel's switches"
-  if (room === "graphics") return "GPU modes switch from the Omarchy menu"
+  if (room === "graphics") return "Switching the GPU mode restarts the laptop"
   if (room === "keyboard") return "When the light turns itself off, and Fn lock"
   if (room === "anime") return "What the lid shows, and when it rests"
   return ""
@@ -860,6 +866,28 @@ function fanConfirm(mode, action, custom) {
   if (!preset) return null
   return { message: "Replace your " + name + " fan curves with " + preset.label + "? Both fans change.",
            confirmText: "Use " + preset.label }
+}
+
+// The confirm prompt for a GPU switch.
+function gpuConfirmText(gpu, mode) {
+  return "Switch to " + gpuModeInfo(mode).label + " GPU mode? The laptop then restarts, closing open windows."
+}
+
+// The banner over every tab while a GPU switch waits for a restart, or null.
+function gpuNotice(gpu, next) {
+  if (!gpu || !next || next === gpu.mode) return null
+  return { key: "gpu", tone: "accent", icon: "󰜉", text: "Restart to finish switching to " + gpuModeInfo(next).label + " GPU mode",
+           action: "restart", actionLabel: "Restart" }
+}
+
+// With Battery saver on, a banner while on battery in Dedicated mode, where
+// the NVIDIA GPU can never sleep, pointing at Hybrid, or null.
+function batteryGpuNotice(gpu, next, onBattery, saver) {
+  if (!saver || !onBattery || !gpu || !gpu.modes || gpu.modes.indexOf("hybrid") === -1) return null
+  if (gpu.mode !== "dedicated" || next !== "dedicated") return null
+  return { key: "gpu-battery", tone: "accent", icon: "󰌪", dismissable: true,
+           text: "On battery in Dedicated mode, where the NVIDIA GPU never sleeps. Hybrid lasts longer",
+           action: "hybrid", actionLabel: "Hybrid" }
 }
 
 // The banner asking to install or update the power helper, or null.

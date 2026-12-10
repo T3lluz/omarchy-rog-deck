@@ -31,6 +31,7 @@ Panel {
   readonly property var profiles: Model.profileChoices(status)
   readonly property var activeInfo: Model.profileInfo(activeProfile)
   readonly property bool ready: !!status && status.asusd === true
+  readonly property string gpuAsk: service ? service.gpuAsk : ""
 
   readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   // Quieter text is the text colour tinted toward the background, which
@@ -250,6 +251,7 @@ Panel {
   readonly property string heroLine: {
     if (!service || !status) return "Reading the laptop"
     if (!ready) return "asusd is not running"
+    if (gpuAsk !== "") return "Restart to switch to " + Model.gpuModeInfo(gpuAsk).label + "?"
     var gpu = status.gpu
     var next = gpu ? String(service.pick("gpu.next", gpu.next)) : ""
     if (gpu && next !== gpu.mode) return "Restart to finish switching to " + Model.gpuModeInfo(next).label
@@ -263,6 +265,7 @@ Panel {
   readonly property string heroKey: {
     if (!service || !status) return "reading"
     if (!ready) return "asusd"
+    if (gpuAsk !== "") return "ask:" + gpuAsk
     var gpu = status.gpu
     if (gpu && String(service.pick("gpu.next", gpu.next)) !== gpu.mode) return "restart"
     if (openRoom !== "") return "room:" + openRoom
@@ -290,12 +293,21 @@ Panel {
 
   function noticeAction(notice) {
     if (!service) return
-    if (notice.action === "update") {
+    if (notice.action === "restart") {
+      var gpu = status ? status.gpu : null
+      if (gpu) service.askGpuMode(String(service.pick("gpu.next", gpu.next)))
+    } else if (notice.action === "update") {
       service.applyUpdate()
+    } else if (notice.action === "hybrid") {
+      service.askGpuMode("hybrid")
     } else if (notice.action === "power-setup") {
       // Full speed wants the helper on models without a CPU limit table too.
       service.ensureHelper(service.settings.fullSpeed.enabled && service.speedCapable)
     }
+  }
+
+  function askGpuMode(mode) {
+    if (service) service.askGpuMode(mode)
   }
 
   // A fan preset or Reset from the fans room or the curve page. Reset, and a
@@ -364,7 +376,11 @@ Panel {
   }
 
   onOpenedChanged: {
-    if (!opened) return
+    if (!opened) {
+      // Closing the panel drops an unanswered restart prompt.
+      if (service) service.gpuAsk = ""
+      return
+    }
     view = "rooms"
     openRoom = ""
     phraseIndex = 0
@@ -631,6 +647,24 @@ Panel {
     }
 
     ConfirmDialog {
+      id: gpuConfirm
+      anchors.fill: parent
+      z: 10
+      opened: root.gpuAsk !== ""
+      message: Model.gpuConfirmText(root.status ? root.status.gpu : null, root.gpuAsk)
+      confirmText: "Restart"
+      foreground: root.fg
+      fontFamily: root.fontFamily
+      // Start on Cancel: Enter alone should never reboot.
+      onOpenedChanged: if (opened) selectedIndex = 0
+      onCanceled: root.service.gpuAsk = ""
+      onConfirmed: {
+        root.service.setGpuMode(root.gpuAsk, true)
+        root.service.gpuAsk = ""
+      }
+    }
+
+    ConfirmDialog {
       id: fanConfirm
       anchors.fill: parent
       z: 10
@@ -639,7 +673,7 @@ Panel {
       confirmText: root.fanAsk ? root.fanAsk.confirmText : ""
       foreground: root.fg
       fontFamily: root.fontFamily
-      // Start on Cancel: Enter alone should never replace a curve.
+      // Start on Cancel, as the GPU switch does.
       onOpenedChanged: if (opened) selectedIndex = 0
       onCanceled: root.fanAsk = null
       onConfirmed: {
@@ -652,7 +686,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       // The dialog that is open, if any, takes the keys.
-      readonly property var dialog: fanConfirm.opened ? fanConfirm : null
+      readonly property var dialog: gpuConfirm.opened ? gpuConfirm : fanConfirm.opened ? fanConfirm : null
       anchors.fill: parent
       onMoveRequested: function(dx, dy) {
         if (keyCatcher.dialog) {

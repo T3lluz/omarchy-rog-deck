@@ -4,7 +4,7 @@ const path = require("path")
 const assert = require("assert")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const Model = new Function(source + "\nreturn { parseStatus, normalizeProfile, profileInfo, profileChoices, steppedProfile, wheelSteps, fanConfirm, actionKind, SWATCHES, SWATCH_NAMES, heatLevels, heatOf, heat, temperature, watts, rpm, maxFan, dgpuLabel, gpuModes, gpuModeInfo, batteryLine, tooltip, defaultSettings, mergeSettings, cleanHex, auraEffects, nextAuraEffect, auraArgs, animeBuiltins, animeContent, refreshTarget, curveString, clampPoint, formatSeconds, barParts, BAR_STATS, PROFILES, GPU_MODES, FAN_PRESETS, ANIME_CONTENT, gpuConfirmText, gpuNotice, saverOverdrive, pptTriple, powerLimitWatts, limitCaption, limitApplied, batteryGpuNotice, powerHelperNotice, screenLevel, speedWanted, speedPlan, speedHint, pixelWatts, pixelTemp, batteryPixel, ROOM_TONES, roomTone, powerState, powerMark, batteryRoom, fanParts, fansState, graphicsState, displayState, keyboardState, animeRoom, heroPhrases, roomLine, roomForTab, hoverRows, MODEL_PIXELS, batteryFacts, fansLine, fanFacts, heatState, fanFigure }")()
+const Model = new Function(source + "\nreturn { parseStatus, normalizeProfile, profileInfo, profileChoices, steppedProfile, wheelSteps, fanConfirm, actionKind, SWATCHES, SWATCH_NAMES, heatLevels, heatOf, heat, temperature, watts, rpm, maxFan, dgpuLabel, gpuModes, gpuModeInfo, batteryLine, tooltip, defaultSettings, mergeSettings, cleanHex, auraEffects, nextAuraEffect, auraArgs, animeBuiltins, animeContent, refreshTarget, curveString, clampPoint, formatSeconds, barParts, BAR_STATS, PROFILES, GPU_MODES, FAN_PRESETS, ANIME_CONTENT, gpuConfirmText, gpuConfirmAction, gpuNeedsInstall, gpuNeedsRoot, gpuFailedNotice, gpuCaption, gpuNotice, saverOverdrive, pptTriple, powerLimitWatts, limitCaption, limitApplied, batteryGpuNotice, powerHelperNotice, screenLevel, saverOn, hasIntegrated, overdriveToRemember, saverUndone, saverHint, speedWanted, speedPlan, speedHint, pixelWatts, pixelTemp, batteryPixel, ROOM_TONES, roomTone, powerState, powerMark, batteryRoom, fanParts, fansState, graphicsState, displayState, keyboardState, animeRoom, heroPhrases, roomLine, roomForTab, hoverRows, MODEL_PIXELS, batteryFacts, fansLine, fanFacts, heatState, fanFigure }")()
 
 // Trimmed from a real `bin/rog-deck status` on a GA402NV.
 const status = {
@@ -327,11 +327,41 @@ assert.strictEqual(Model.mergeSettings('{"updates":{"autoCheck":false}}').update
 // GPU switch prompt and the restart banner
 assert.strictEqual(Model.gpuConfirmText({}, "dedicated"), "Switch to Dedicated GPU mode? The laptop then restarts, closing open windows.")
 assert.strictEqual(Model.gpuConfirmText({}, "hybrid"), "Switch to Hybrid GPU mode? The laptop then restarts, closing open windows.")
+// Integrated: Cardwire first, then a password, and what stops working.
+const inHybrid = { mode: "hybrid", modes: ["integrated", "hybrid", "dedicated"], needsSetup: false, needsRoot: false, failed: false, ports: ["DP", "HDMI"], screens: [] }
+const noCardwire = Object.assign({}, inHybrid, { needsSetup: true })
+assert.ok(Model.gpuNeedsInstall(noCardwire, "integrated"))
+assert.ok(!Model.gpuNeedsInstall(noCardwire, "dedicated"), "the MUX needs nothing installed")
+assert.ok(!Model.gpuNeedsInstall(null, "integrated"))
+assert.ok(/needs Cardwire/.test(Model.gpuConfirmText(noCardwire, "integrated")))
+assert.strictEqual(Model.gpuConfirmAction(noCardwire, "integrated"), "Install")
+assert.strictEqual(Model.gpuConfirmAction(inHybrid, "integrated"), "Restart")
+assert.ok(/The HDMI port stays dark\. It asks for your password/.test(Model.gpuConfirmText(inHybrid, "integrated")))
+assert.ok(/The screen on HDMI goes dark\./.test(Model.gpuConfirmText(Object.assign({}, inHybrid, { screens: ["HDMI"] }), "integrated")))
+assert.ok(!/HDMI/.test(Model.gpuConfirmText(inHybrid, "dedicated")))
+// The password is asked for only when Cardwire goes on or off.
+const inIntegrated = Object.assign({}, inHybrid, { mode: "integrated", needsRoot: true })
+const didNotStart = Object.assign({}, inHybrid, { needsRoot: true, failed: true })
+assert.deepStrictEqual(["integrated", "hybrid", "dedicated"].map(m => Model.gpuNeedsRoot(inHybrid, m)), [true, false, false])
+assert.deepStrictEqual(["integrated", "hybrid", "dedicated"].map(m => Model.gpuNeedsRoot(inIntegrated, m)), [false, true, true])
+assert.deepStrictEqual(["integrated", "hybrid", "dedicated"].map(m => Model.gpuNeedsRoot(didNotStart, m)), [true, true, true])
+assert.strictEqual(Model.gpuNeedsRoot(null, "integrated"), false)
+// It didn't start: say so, once, with a way to stop it trying.
+assert.strictEqual(Model.gpuFailedNotice(inHybrid), null)
+assert.strictEqual(Model.gpuFailedNotice(null), null)
+assert.strictEqual(Model.gpuFailedNotice(didNotStart).action, "gpu-clear")
+assert.ok(/laptop is in Hybrid/.test(Model.gpuFailedNotice(didNotStart).text))
+// The line under the cells.
+assert.ok(/Omarchy menu/.test(Model.gpuCaption({ mode: "integrated", modes: [], owner: "omarchy" }, "integrated")))
+assert.ok(/dgpu_disable 0/.test(Model.gpuCaption({ mode: "integrated", modes: [], owner: "firmware" }, "integrated")))
+assert.ok(/Starts in Integrated mode after the next restart\. Pick Hybrid to cancel\./.test(Model.gpuCaption(inHybrid, "integrated")))
+assert.ok(/Switching restarts the laptop/.test(Model.gpuCaption(inHybrid, "hybrid")))
+assert.strictEqual(Model.gpuCaption(null, ""), "")
 assert.strictEqual(Model.gpuNotice({ mode: "hybrid" }, "hybrid"), null)
 assert.strictEqual(Model.gpuNotice(null, "hybrid"), null)
 assert.strictEqual(Model.gpuNotice({ mode: "hybrid" }, "dedicated").text, "Restart to finish switching to Dedicated GPU mode")
 // Integrated is Omarchy's: never offered as a pick, but still named.
-assert.deepStrictEqual(Model.gpuModes({ modes: ["hybrid", "dedicated"] }).map(m => m.value), ["hybrid", "dedicated"])
+assert.deepStrictEqual(Model.gpuModes({ modes: ["dedicated", "hybrid", "integrated"] }).map(m => m.value), ["integrated", "hybrid", "dedicated"])
 assert.strictEqual(Model.gpuModeInfo("integrated").label, "Integrated")
 
 // Battery saver and panel overdrive
@@ -342,7 +372,7 @@ assert.deepStrictEqual(Model.saverOverdrive(false, 0, 0), { set: null })
 assert.deepStrictEqual(Model.saverOverdrive(false, 1, 1), { set: null })
 assert.deepStrictEqual(Model.saverOverdrive(false, 0, null), { set: null })
 assert.deepStrictEqual(Model.saverOverdrive(true, null, 1), { set: null })
-assert.deepStrictEqual(Model.defaultSettings().saver, { enabled: false, screen: true, wifi: true, overdriveAc: null })
+assert.deepStrictEqual(Model.defaultSettings().saver, { enabled: false, screen: true, wifi: true, keyboard: false, visuals: false, overdriveAc: null, integrated: true, held: false })
 const saved = Model.mergeSettings('{"saver":{"enabled":true,"overdriveAc":1},"powerLimit":{"enabled":true,"watts":20}}')
 assert.strictEqual(saved.saver.enabled, true)
 assert.strictEqual(saved.saver.overdriveAc, 1)
@@ -353,6 +383,37 @@ assert.deepStrictEqual(Model.mergeSettings('{"powerLimit":{"watts":"lots"}}').po
 assert.strictEqual(Model.screenLevel(true, { screen: true }), 3)
 assert.strictEqual(Model.screenLevel(true, { screen: false }), 0)
 assert.strictEqual(Model.screenLevel(false, { screen: true }), 0)
+
+// In Integrated the saver is on by itself, unless that is switched off.
+const byHand = { saver: { enabled: true, integrated: false } }
+const byMode = { saver: { enabled: false, integrated: true } }
+const neither = { saver: { enabled: false, integrated: false } }
+const modes = ["integrated", "hybrid", "dedicated"].map(m => ({ mode: m, modes: ["integrated", "hybrid", "dedicated"] }))
+assert.deepStrictEqual(modes.map(g => Model.saverOn(byHand, g)), [true, true, true])
+assert.deepStrictEqual(modes.map(g => Model.saverOn(byMode, g)), [true, false, false])
+assert.deepStrictEqual(modes.map(g => Model.saverOn(neither, g)), [false, false, false])
+assert.strictEqual(Model.saverOn(byMode, null), false, "no GPU status yet")
+assert.strictEqual(Model.saverOn(null, modes[0]), false)
+assert.ok(Model.mergeSettings('{"saver":{"enabled":false}}').saver.integrated, "settings from before 1.5 get it")
+assert.ok(Model.hasIntegrated(modes[1]) && !Model.hasIntegrated({ mode: "hybrid", modes: ["hybrid", "dedicated"] }) && !Model.hasIntegrated(null))
+// What to put back is read as it starts; an "off" right after login may be the saver's own.
+assert.strictEqual(Model.overdriveToRemember(1, 0, false), 1)
+assert.strictEqual(Model.overdriveToRemember(0, 1, true), 0, "off by hand on the charger stays off")
+assert.strictEqual(Model.overdriveToRemember(0, 1, false), 1)
+assert.strictEqual(Model.overdriveToRemember(null, 1, true), 1)
+// The marker goes only once overdrive reads right, also after a restart into Hybrid.
+assert.strictEqual(Model.saverUndone(true, 0, 1, true), false)
+assert.strictEqual(Model.saverUndone(false, 0, 1, true), false, "not back on yet")
+assert.strictEqual(Model.saverUndone(false, 1, 1, true), true)
+assert.strictEqual(Model.saverUndone(false, 0, 0, true), true, "it was off before")
+assert.strictEqual(Model.saverUndone(false, null, 1, false), false, "asusd isn't up yet")
+assert.ok(/because the GPU mode is Integrated/.test(Model.saverHint({ enabled: false, wifi: true }, true)))
+assert.ok(!/Wi-Fi/.test(Model.saverHint({ enabled: false, wifi: true }, true)), "Integrated leaves Wi-Fi alone")
+assert.ok(/Wi-Fi power save/.test(Model.saverHint({ enabled: true, wifi: true }, true)))
+assert.ok(/keyboard light off/.test(Model.saverHint({ enabled: true, wifi: true, keyboard: true }, true)))
+assert.ok(/blur and animations off/.test(Model.saverHint({ enabled: true, wifi: true, visuals: true }, true)))
+assert.strictEqual(Model.actionKind(["saver", "kbd", "off"]), "saver kbd")
+assert.strictEqual(Model.actionKind(["saver", "visuals", "off"]), "saver visuals")
 
 // CPU limit: the GA402NV's ranges on battery and on the charger
 const dc = { spl: [15, 35], sppt: [25, 35], fppt: [35, 65] }

@@ -2,9 +2,9 @@ import QtQuick
 import qs.Commons
 import "../Model.js" as Model
 
-// The graphics room opened: Hybrid and Dedicated (the firmware MUX), one
-// click each (a switch restarts the laptop, after a prompt), and the bar
-// switches. Integrated is Omarchy's menu's, so it is never offered here.
+// The graphics room opened: the GPU modes this laptop has, one click each (a
+// switch restarts the laptop, after a prompt), and the bar switches. With
+// Integrated set from Omarchy's menu there is nothing to pick here.
 Column {
   id: drawer
 
@@ -13,7 +13,6 @@ Column {
   readonly property var status: host.status
   readonly property var gpu: status && status.gpu ? status.gpu : null
   readonly property string next: gpu && service ? String(service.pick("gpu.next", gpu.next)) : ""
-  readonly property bool pending: !!gpu && next !== gpu.mode
   readonly property color tone: host.toneOf("graphics")
 
   width: parent ? parent.width : 0
@@ -31,16 +30,7 @@ Column {
   Caption {
     width: parent.width
     visible: !!drawer.gpu
-    text: {
-      if (!drawer.gpu) return ""
-      if (drawer.gpu.modes.length === 0) {
-        if (drawer.gpu.mode === "integrated" || drawer.next === "integrated")
-          return "Integrated mode comes from the Omarchy menu (Trigger, Hardware). Switch back to Hybrid there to pick Dedicated here."
-        return Model.gpuModeInfo(drawer.gpu.mode).hint + "."
-      }
-      if (drawer.pending) return "Starts in " + Model.gpuModeInfo(drawer.next).label + " mode after the next restart. Pick " + Model.gpuModeInfo(drawer.gpu.mode).label + " to cancel."
-      return Model.gpuModeInfo(drawer.next).hint + ". Switching restarts the laptop."
-    }
+    text: Model.gpuCaption(drawer.gpu, drawer.next)
     foreground: drawer.host.fg
     fontFamily: drawer.host.fontFamily
   }

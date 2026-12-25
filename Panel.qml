@@ -251,6 +251,7 @@ Panel {
   readonly property string heroLine: {
     if (!service || !status) return "Reading the laptop"
     if (!ready) return "asusd is not running"
+    if (gpuAsk !== "" && Model.gpuNeedsInstall(status.gpu, gpuAsk)) return "Integrated needs Cardwire first"
     if (gpuAsk !== "") return "Restart to switch to " + Model.gpuModeInfo(gpuAsk).label + "?"
     var gpu = status.gpu
     var next = gpu ? String(service.pick("gpu.next", gpu.next)) : ""
@@ -300,6 +301,8 @@ Panel {
       service.applyUpdate()
     } else if (notice.action === "hybrid") {
       service.askGpuMode("hybrid")
+    } else if (notice.action === "gpu-clear") {
+      service.setGpuMode("hybrid", false)
     } else if (notice.action === "power-setup") {
       // Full speed wants the helper on models without a CPU limit table too.
       service.ensureHelper(service.settings.fullSpeed.enabled && service.speedCapable)
@@ -652,14 +655,14 @@ Panel {
       z: 10
       opened: root.gpuAsk !== ""
       message: Model.gpuConfirmText(root.status ? root.status.gpu : null, root.gpuAsk)
-      confirmText: "Restart"
+      confirmText: Model.gpuConfirmAction(root.status ? root.status.gpu : null, root.gpuAsk)
       foreground: root.fg
       fontFamily: root.fontFamily
       // Start on Cancel: Enter alone should never reboot.
       onOpenedChanged: if (opened) selectedIndex = 0
       onCanceled: root.service.gpuAsk = ""
       onConfirmed: {
-        root.service.setGpuMode(root.gpuAsk, true)
+        root.service.confirmGpuMode(root.gpuAsk)
         root.service.gpuAsk = ""
       }
     }

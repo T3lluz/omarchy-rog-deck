@@ -12,6 +12,7 @@ Column {
   readonly property var display: status && status.display ? status.display : null
   readonly property var armoury: status && status.armoury ? status.armoury : ({})
   readonly property var saver: service ? service.settings.saver : ({ enabled: false, wifi: true })
+  readonly property bool saverOn: !!service && service.saverOn
   readonly property var screenSaving: status && status.saver ? status.saver.screen : null
   readonly property color tone: host.toneOf("display")
 
@@ -40,7 +41,7 @@ Column {
     visible: !!drawer.armoury.panel_overdrive
     icon: ""
     label: "Panel overdrive"
-    hint: "Faster pixel response, less ghosting" + (drawer.saver.enabled ? ". Off on battery (Battery saver)" : "")
+    hint: "Faster pixel response, less ghosting" + (drawer.saverOn ? ". Off on battery (Battery saver)" : "")
     checked: drawer.armouryOn("panel_overdrive")
     foreground: drawer.host.fg
     accent: drawer.tone
@@ -51,16 +52,16 @@ Column {
   SwitchRow {
     width: parent.width
     visible: !!drawer.screenSaving && drawer.screenSaving.available
-    interactive: drawer.saver.enabled
+    interactive: drawer.saverOn
     icon: ""
     label: "Screen power saving"
     hint: {
       var s = drawer.screenSaving
-      if (!drawer.saver.enabled) return "Part of Battery saver, in the battery room"
+      if (!drawer.saverOn) return "Part of Battery saver, in the battery room"
       if (s && s.level > 0) return "Saving now: less backlight power, less accurate colours"
       return "On battery: less backlight power, less accurate colours"
     }
-    checked: drawer.saver.enabled && drawer.saver.screen
+    checked: drawer.saverOn && drawer.saver.screen
     foreground: drawer.host.fg
     accent: drawer.tone
     fontFamily: drawer.host.fontFamily

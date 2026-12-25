@@ -12,6 +12,7 @@ Column {
   readonly property var service: host.service
   readonly property var status: host.status
   readonly property var battery: status && status.battery ? status.battery : null
+  readonly property var gpu: status && status.gpu ? status.gpu : null
   readonly property int limit: battery && service ? service.pick("battery.limit", battery.limit) || 100 : 100
   readonly property var saver: service ? service.settings.saver : ({ enabled: false, wifi: true })
   readonly property color tone: host.toneOf("battery")
@@ -76,13 +77,52 @@ Column {
     width: parent.width
     icon: ""
     label: "Battery saver"
-    hint: "On battery: 60 Hz, panel overdrive off, screen power saving" + (drawer.saver.wifi ? ", Wi-Fi power save" : "")
-      + ". All back when plugged in"
+    hint: Model.saverHint(drawer.saver, !!drawer.service && drawer.service.saverActive)
     checked: drawer.saver.enabled
     foreground: drawer.host.fg
     accent: drawer.tone
     fontFamily: drawer.host.fontFamily
     onToggled: drawer.service.setSaver(!checked)
+  }
+
+  // With Battery saver on by hand it holds in every GPU mode already.
+  SwitchRow {
+    width: parent.width
+    visible: Model.hasIntegrated(drawer.gpu) && !drawer.saver.enabled
+    icon: ""
+    label: "Saver in Integrated"
+    hint: "Battery saver turns on by itself while the GPU mode is Integrated"
+    checked: drawer.saver.integrated
+    foreground: drawer.host.fg
+    accent: drawer.tone
+    fontFamily: drawer.host.fontFamily
+    onToggled: drawer.service.setSaverIntegrated(!checked)
+  }
+
+  SwitchRow {
+    width: parent.width
+    visible: !!drawer.service && drawer.service.saverOn
+    icon: ""
+    label: "Keyboard light off"
+    hint: "Turns the keyboard light off on battery, back on when plugged in"
+    checked: !!drawer.saver.keyboard
+    foreground: drawer.host.fg
+    accent: drawer.tone
+    fontFamily: drawer.host.fontFamily
+    onToggled: drawer.service.setSaverKeyboard(!checked)
+  }
+
+  SwitchRow {
+    width: parent.width
+    visible: !!drawer.service && drawer.service.saverOn
+    icon: ""
+    label: "Blur and animations off"
+    hint: "Turns off Hyprland blur, shadows and animations on battery"
+    checked: !!drawer.saver.visuals
+    foreground: drawer.host.fg
+    accent: drawer.tone
+    fontFamily: drawer.host.fontFamily
+    onToggled: drawer.service.setSaverVisuals(!checked)
   }
 
   RoomPicks {

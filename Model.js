@@ -69,7 +69,7 @@ function actionKind(args) {
   if (cmd === "kbd" && sub === "brightness") return "kbd brightness"
   if (cmd === "power" && (sub === "limit" || sub === "off")) return "power limit"
   if (cmd === "speed" || cmd === "profile" || cmd === "refresh" || cmd === "fnlock" || cmd === "gpu") return cmd
-  if (cmd === "saver" && (sub === "screen" || sub === "wifi")) return "saver " + sub
+  if (cmd === "saver" && (sub === "screen" || sub === "wifi" || sub === "kbd" || sub === "visuals")) return "saver " + sub
   if (cmd === "anime" && (sub === "on" || sub === "off")) return "anime power"
   if (cmd === "anime" && sub === "brightness") return "anime brightness"
   if (cmd === "battery" && sub === "limit") return "battery limit"
@@ -155,11 +155,11 @@ function dgpuLabel(state) {
   return state || "—"
 }
 
-// GPU modes, in tile order. bin/rog-deck lists the ones ROG Deck switches
-// here (Hybrid and Dedicated, the firmware MUX); Integrated is named for the
-// room's state line only, since Omarchy's menu owns that mode.
+// GPU modes, in tile order. bin/rog-deck lists the ones this laptop can
+// switch to: Integrated is Cardwire hiding the NVIDIA GPU from programs,
+// Hybrid and Dedicated are the firmware MUX.
 var GPU_MODES = [
-  { value: "integrated", label: "Integrated", icon: "󰌪", pixel: "leaf", hint: "AMD only, NVIDIA powered off. Longest battery" },
+  { value: "integrated", label: "Integrated", icon: "󰌪", pixel: "leaf", hint: "Programs only see the AMD GPU, NVIDIA stays asleep. Longest battery" },
   { value: "hybrid", label: "Hybrid", icon: "󰢮", pixel: "gpu", hint: "AMD drives the screen, NVIDIA wakes for games" },
   { value: "dedicated", label: "Dedicated", icon: "󰓅", pixel: "speed-fast", hint: "NVIDIA drives the screen directly (MUX). Lowest latency, most power" }
 ]
@@ -197,9 +197,13 @@ function defaultSettings() {
     fnlock: null,
     refresh: null,
     // Battery saver: on battery, 60 Hz, panel overdrive off, panel power
-    // saving and Wi-Fi power save. overdriveAc is the overdrive choice made
-    // on the charger, put back when it returns.
-    saver: { enabled: false, screen: true, wifi: true, overdriveAc: null },
+    // saving and Wi-Fi power save, plus optional keyboard light off and
+    // Hyprland blur/shadows/animations off. overdriveAc is the overdrive
+    // choice made on the charger, put back when it returns.
+    // integrated: also hold it in Integrated GPU mode with the switch off.
+    // held: it was holding when last seen, so what it changed can be put
+    // back after a shell restart or a restart into another GPU mode.
+    saver: { enabled: false, screen: true, wifi: true, keyboard: false, visuals: false, overdriveAc: null, integrated: true, held: false },
     // Silent's CPU limit in watts, applied only while Silent is active.
     powerLimit: { enabled: false, watts: 15 },
     // Full speed on the charger in Balanced: the CPU's performance energy
@@ -367,6 +371,44 @@ function refreshTarget(mode, display, onAc, saver) {
 }
 
 // ------------------------------------------------------ battery saver
+
+// Whether Battery saver is on: switched on, or by itself in Integrated GPU
+// mode, which is picked for the battery. It still only holds on battery.
+function saverOn(settings, gpu) {
+  var saver = settings && settings.saver
+  if (!saver) return false
+  return saver.enabled === true || (saver.integrated === true && !!gpu && gpu.mode === "integrated")
+}
+
+// Whether this laptop has Integrated GPU mode, running or to pick.
+function hasIntegrated(gpu) {
+  return !!gpu && (gpu.mode === "integrated" || (Array.isArray(gpu.modes) && gpu.modes.indexOf("integrated") !== -1))
+}
+
+// The overdrive to put back after the saver, as it starts holding: what the
+// panel has now. Just after the shell starts (sawStart false) an "off" may be
+// the saver's own from before, so what was remembered stays.
+function overdriveToRemember(current, remembered, sawStart) {
+  if (current === 1) return 1
+  return current === 0 && sawStart ? 0 : remembered
+}
+
+// The line under the Battery saver switch.
+function saverHint(saver, active) {
+  var parts = ["60 Hz", "panel overdrive off", "screen power saving"]
+  if (saver && saver.keyboard) parts.push("keyboard light off")
+  if (saver && saver.visuals) parts.push("blur and animations off")
+  var does = parts.join(", ")
+  if (active && !saver.enabled) return "On now because the GPU mode is Integrated: " + does
+  return "On battery: " + does + (saver.wifi ? ", Wi-Fi power save" : "") + ". All back when plugged in"
+}
+
+// Whether the saver's marker can go: it no longer holds, and overdrive reads
+// what it was. asusd not answering yet (null) keeps the marker.
+function saverUndone(active, current, remembered, hasAsusd) {
+  if (active || !hasAsusd) return false
+  return current === null || remembered !== 1 || current === 1
+}
 
 // What Battery saver does to panel overdrive when it starts (active) or
 // stops holding the battery settings: { set: 0|1|null, remember: 0|1 }.
@@ -868,9 +910,63 @@ function fanConfirm(mode, action, custom) {
            confirmText: "Use " + preset.label }
 }
 
+// Whether a pick needs Cardwire installed before it can go ahead.
+function gpuNeedsInstall(gpu, mode) {
+  return mode === "integrated" && !!gpu && gpu.needsSetup === true
+}
+
+// Whether a switch asks for the password: Cardwire goes on or off with it.
+function gpuNeedsRoot(gpu, mode) {
+  return !!gpu && (gpu.needsRoot === true ? mode !== "integrated" || gpu.failed === true : mode === "integrated")
+}
+
+// The screens that go dark in Integrated: whatever hangs off the NVIDIA GPU.
+function gpuDarkPorts(gpu) {
+  var ports = gpu && gpu.ports ? gpu.ports : []
+  var screens = gpu && gpu.screens ? gpu.screens : []
+  if (screens.length > 0) return "The screen on " + screens.join(" and ") + " goes dark. "
+  if (ports.indexOf("HDMI") !== -1) return "The HDMI port stays dark. "
+  return ""
+}
+
 // The confirm prompt for a GPU switch.
 function gpuConfirmText(gpu, mode) {
-  return "Switch to " + gpuModeInfo(mode).label + " GPU mode? The laptop then restarts, closing open windows."
+  if (gpuNeedsInstall(gpu, mode))
+    return "Integrated mode needs Cardwire, a service from the AUR that hides the NVIDIA GPU from programs. "
+      + "Install it in a terminal now, then pick Integrated again?"
+  var text = "Switch to " + gpuModeInfo(mode).label + " GPU mode? "
+  if (mode === "integrated")
+    text += "Everything runs on the AMD GPU, so games are slower and CUDA doesn't work. " + gpuDarkPorts(gpu)
+  return text + (gpuNeedsRoot(gpu, mode) ? "It asks for your password, then restarts the laptop, closing open windows."
+                                         : "The laptop then restarts, closing open windows.")
+}
+
+function gpuConfirmAction(gpu, mode) {
+  return gpuNeedsInstall(gpu, mode) ? "Install" : "Restart"
+}
+
+// The banner when Integrated was picked but this boot came up without it.
+// Hybrid is what the laptop falls back to, so nothing is broken; Clear stops
+// it from trying again.
+function gpuFailedNotice(gpu) {
+  if (!gpu || gpu.failed !== true) return null
+  return { key: "gpu-failed", tone: "urgent", icon: "󰢮",
+           text: "Integrated mode didn't start, so the laptop is in " + gpuModeInfo(gpu.mode).label
+             + ". The reason is in: journalctl -b -u cardwired",
+           action: "gpu-clear", actionLabel: "Clear" }
+}
+
+// The line under the mode cells, when no switch is waiting.
+function gpuCaption(gpu, next) {
+  if (!gpu) return ""
+  if (gpu.owner === "omarchy")
+    return "Integrated mode comes from the Omarchy menu (Trigger, Hardware). Switch back to Hybrid there to pick a mode here."
+  if (gpu.owner === "firmware")
+    return "The NVIDIA GPU is switched off in the firmware. Run asusctl armoury set dgpu_disable 0 and restart to pick a mode here."
+  if (!gpu.modes || gpu.modes.length === 0) return gpuModeInfo(gpu.mode).hint + "."
+  if (next !== gpu.mode)
+    return "Starts in " + gpuModeInfo(next).label + " mode after the next restart. Pick " + gpuModeInfo(gpu.mode).label + " to cancel."
+  return gpuModeInfo(next).hint + ". Switching restarts the laptop."
 }
 
 // The banner over every tab while a GPU switch waits for a restart, or null.

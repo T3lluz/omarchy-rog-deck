@@ -230,5 +230,125 @@ class Triple(unittest.TestCase):
         self.assertEqual(backend.ppt_triple(35, table), (35, 35, 35))
 
 
+class SaverExtras(unittest.TestCase):
+    def test_armoury_status_skips_dgpu_power_state(self):
+        seen = []
+        saved_get_all = backend.get_all
+        def fake_get_all(path, iface, service=backend.ASUSD):
+            seen.append(path)
+            return {"AvailableAttrs": ["current_value"], "CurrentValue": 1, "PossibleValues": [0, 1]}
+        backend.get_all = fake_get_all
+        try:
+            attrs = backend.armoury_status([
+                backend.ROOT + "/asus_armoury/panel_overdrive",
+                backend.ROOT + "/asus_armoury/dgpu_power_state",
+            ])
+            self.assertIn("panel_overdrive", attrs)
+            self.assertNotIn("dgpu_power_state", attrs)
+            self.assertEqual(seen, [backend.ROOT + "/asus_armoury/panel_overdrive"])
+        finally:
+            backend.get_all = saved_get_all
+
+    def test_saver_kbd_remembers_and_restores_without_fighting_manual_changes(self):
+        names = ("KBD_SAVER_FILE", "KBD_IDLE_FILE", "kbd_led", "brightnessctl")
+        saved = {n: getattr(backend, n) for n in names}
+        with tempfile.TemporaryDirectory() as folder:
+            led = os.path.join(folder, "kbd")
+            os.makedirs(led)
+            bright = os.path.join(led, "brightness")
+            with open(bright, "w") as f:
+                f.write("2\n")
+            calls = []
+            def fake_bctl(*args):
+                calls.append(args)
+                with open(bright, "w") as f:
+                    f.write(args[-1] + "\n")
+            backend.KBD_SAVER_FILE = os.path.join(folder, "state", "saver-kbd")
+            backend.KBD_IDLE_FILE = os.path.join(folder, "run", "kbd-idle")
+            backend.kbd_led = lambda: led
+            backend.brightnessctl = fake_bctl
+            try:
+                backend.saver(["kbd", "off"])
+                self.assertEqual(backend.read_int(bright), 0)
+                self.assertTrue(os.path.exists(backend.KBD_SAVER_FILE))
+                # Manual raise while on battery stays untouched by a second off call.
+                with open(bright, "w") as f:
+                    f.write("1\n")
+                calls.clear()
+                backend.saver(["kbd", "off"])
+                self.assertEqual(calls, [])
+                self.assertEqual(backend.read_int(bright), 1)
+                # Restoring on AC when user raised it leaves user's level alone and clears marker.
+                backend.saver(["kbd", "on"])
+                self.assertEqual(calls, [])
+                self.assertFalse(os.path.exists(backend.KBD_SAVER_FILE))
+                # If idle-off had already dimmed 2 -> 0, saver_kbd_off still remembers 2.
+                os.makedirs(os.path.dirname(backend.KBD_IDLE_FILE), exist_ok=True)
+                with open(backend.KBD_IDLE_FILE, "w") as f:
+                    f.write("2 0\n")
+                with open(bright, "w") as f:
+                    f.write("0\n")
+                backend.saver(["kbd", "off"])
+                self.assertFalse(os.path.exists(backend.KBD_IDLE_FILE))
+                backend.saver(["kbd", "on"])
+                self.assertEqual(backend.read_int(bright), 2)
+            finally:
+                for n, v in saved.items():
+                    setattr(backend, n, v)
+
+    def test_saver_visuals_saves_disables_and_restores_exact_options(self):
+        names = ("VISUALS_HELD", "run", "act", "shutil")
+        saved_attrs = {n: getattr(backend, n) for n in names}
+        with tempfile.TemporaryDirectory() as folder:
+            backend.VISUALS_HELD = os.path.join(folder, "rog-deck", "saver-visuals.json")
+            evals = []
+            batches = []
+            current = {
+                "decoration:blur:enabled": 1,
+                "decoration:shadow:enabled": 0,
+                "animations:enabled": 1,
+            }
+            def fake_run(cmd, timeout=3):
+                if cmd[:3] == ["hyprctl", "-j", "getoption"]:
+                    val = current[cmd[3]]
+                    if cmd[3] == "animations:enabled":
+                        return '{"int": %d}' % val
+                    return '{"bool": %s}' % ("true" if val else "false")
+                if cmd[:2] == ["hyprctl", "eval"]:
+                    evals.append(cmd[2])
+                    return "ok"
+                return None
+            def fake_act(cmd, timeout=10):
+                batches.append(cmd)
+            class FakeShutil:
+                which = staticmethod(lambda name: "/usr/bin/hyprctl" if name == "hyprctl" else None)
+            backend.run = fake_run
+            backend.act = fake_act
+            backend.shutil = FakeShutil
+            try:
+                backend.saver(["visuals", "off"])
+                self.assertTrue(os.path.exists(backend.VISUALS_HELD))
+                self.assertEqual(len(evals), 1)
+                self.assertIn("blur = { enabled = false }", evals[0])
+                self.assertIn("animations = { enabled = false }", evals[0])
+                self.assertEqual(batches, [])
+                # Second off is a no-op so saved values aren't overwritten with zeros.
+                backend.saver(["visuals", "off"])
+                self.assertEqual(len(evals), 1)
+                # Restore writes back exact saved values (shadow stays false, blur/anim back to true).
+                backend.saver(["visuals", "on"])
+                self.assertFalse(os.path.exists(backend.VISUALS_HELD))
+                self.assertEqual(len(evals), 2)
+                self.assertIn("blur = { enabled = true }", evals[1])
+                self.assertIn("shadow = { enabled = false }", evals[1])
+                self.assertIn("animations = { enabled = true }", evals[1])
+                # Restoring when nothing is held does nothing.
+                backend.saver(["visuals", "on"])
+                self.assertEqual(len(evals), 2)
+            finally:
+                for n, v in saved_attrs.items():
+                    setattr(backend, n, v)
+
+
 if __name__ == "__main__":
     unittest.main()

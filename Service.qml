@@ -61,10 +61,13 @@ Item {
   // Battery saver holds its settings while on battery. lastSaverActive is
   // what the last applyPower saw (null until the first one after the shell
   // starts); saverSince is when that last changed.
-  readonly property bool saverActive: settingsLoaded && settings.saver.enabled && UPower.onBattery
+  // In Integrated GPU mode it is on by itself (Model.saverOn).
+  readonly property bool saverOn: settingsLoaded && Model.saverOn(settings, status ? status.gpu : null)
+  readonly property bool saverActive: saverOn && UPower.onBattery
   // The charger as the power jobs here see it, for captions that describe them.
   readonly property bool onBattery: UPower.onBattery
   property var lastSaverActive: null
+  property bool wifiHeld: false
   property real saverSince: 0
   // applyPower runs on a fresh status: a trigger asks for one and the reply
   // applies. force: the firmware may have reset the CPU limits since.
@@ -176,9 +179,15 @@ Item {
       if (settings.fnlock !== now) saveSetting(["fnlock"], now)
     }
     var od = status.armoury ? status.armoury.panel_overdrive : null
-    if (od && settings.saver.enabled && lastSaverActive === false && !pendingApply && Date.now() - saverSince > 15000
+    if (od && saverOn && !settings.saver.held && lastSaverActive === false && !pendingApply && Date.now() - saverSince > 15000
         && Number(od.value) !== settings.saver.overdriveAc)
       saveSetting(["saver", "overdriveAc"], Number(od.value))
+    // Omarchy's udev rule resets Wi-Fi power save to off on unverified chips
+    // whenever a power_supply change fires; put it back while Battery saver holds.
+    var wifi = status.saver ? status.saver.wifi : null
+    if (saverActive && settings.saver.enabled && settings.saver.wifi
+        && status.power && status.power.helper === "ok" && wifi === false)
+      run(["saver", "wifi", "on"])
   }
 
   // ---------------------------------------------- battery saver, CPU limit
@@ -199,35 +208,66 @@ Item {
     if (!settingsLoaded || !status) return
     var saver = settings.saver
     var active = saverActive
-    var was = lastSaverActive
-    var changed = was !== active
+    // The marker outlives the shell and a restart: Integrated can hold the
+    // saver and the next boot be Hybrid, where it is off and has to undo.
+    var was = saver.held || lastSaverActive === true
+    var lastWas = lastSaverActive
+    var changed = lastWas !== active
     if (changed) {
       lastSaverActive = active
       saverSince = Date.now()
     }
-    // Overdrive and Wi-Fi follow the saver starting or stopping, so a switch
-    // flipped by hand on battery stays until the next plug or unplug. For a
-    // few seconds after, they are checked again: asusd puts its own saved
-    // overdrive back on every plug and unplug. With the saver off they are
-    // left alone, except to undo what it held when it was just switched off.
+    var od = status.armoury ? status.armoury.panel_overdrive : null
+    var odNow = od ? Number(od.value) : null
+    if (active && !was) {
+      saveSetting(["saver", "overdriveAc"], Model.overdriveToRemember(odNow, saver.overdriveAc, lastWas === false))
+      saveSetting(["saver", "held"], true)
+      saver = settings.saver
+    }
+    // Overdrive follows the saver starting or stopping, so a switch flipped by
+    // hand on battery stays until the next plug or unplug. For a few seconds
+    // after, it is checked again: asusd puts its own saved overdrive back on
+    // every plug and unplug. With the saver off it is left alone, except to
+    // undo what it held when it was just switched off.
     var settling = Date.now() - saverSince < 15000
-    if (settling && (saver.enabled || was === true)) {
-      var od = status.armoury ? status.armoury.panel_overdrive : null
+    if (settling && (active || was || saver.enabled)) {
       var plan = Model.saverOverdrive(active, od ? Number(pick("armoury.panel_overdrive", od.value)) : null, saver.overdriveAc)
       if (plan.remember !== undefined && plan.remember !== saver.overdriveAc) saveSetting(["saver", "overdriveAc"], plan.remember)
       if (plan.set !== null) setArmoury("panel_overdrive", plan.set)
-      var wifi = status.saver ? status.saver.wifi : null
-      if (saver.wifi && status.power && status.power.helper === "ok" && wifi !== null && wifi !== active)
-        run(["saver", "wifi", active ? "on" : "off"])
     }
+    // Wi-Fi power save only with Battery saver switched on by hand: some chips
+    // drop the link with it, so Integrated never turns it on itself. Checked on
+    // every apply (not only during settling) because udev power_supply events
+    // can reset unverified radios back to off.
+    var wifi = status.saver ? status.saver.wifi : null
+    var wifiWant = active && saver.enabled
+    if (saver.wifi && (saver.enabled || wifiHeld) && status.power && status.power.helper === "ok" && wifi !== null && wifi !== wifiWant)
+      run(["saver", "wifi", wifiWant ? "on" : "off"])
+    wifiHeld = wifiWant && saver.wifi
     // Panel power savings: power-profiles-daemon's own action waits for 50%
     // battery, so Battery saver sets the level itself while it holds.
     var screen = status.saver ? status.saver.screen : null
     var helperOk = !!status.power && status.power.helper === "ok"
-    if (screen && screen.available && helperOk && (saver.enabled || was === true)) {
+    if (screen && screen.available && helperOk && (active || was || saver.enabled)) {
       var level = Model.screenLevel(active, saver)
-      if (screen.level !== level || (saver.enabled && screen.ppd)) run(["saver", "screen", String(level)])
+      if (screen.level !== level || ((active || saver.enabled) && screen.ppd)) run(["saver", "screen", String(level)])
     }
+    // Keyboard light and Hyprland visuals: each tracks its own saved AC state
+    // on disk so turning off on battery and restoring on AC is idempotent and
+    // respects manual keyboard changes while unplugged.
+    var kbdHeld = !!(status.saver && status.saver.kbd)
+    var kbdWant = active && saver.keyboard === true
+    if (kbdWant && !kbdHeld) run(["saver", "kbd", "off"])
+    else if (!kbdWant && kbdHeld) run(["saver", "kbd", "on"])
+    var visualsHeld = !!(status.saver && status.saver.visuals)
+    var visualsWant = active && saver.visuals === true
+    if (visualsWant && !visualsHeld) run(["saver", "visuals", "off"])
+    else if (!visualsWant && visualsHeld) run(["saver", "visuals", "on"])
+    // Off with no rate picked: 60 Hz was the saver's, so back to the top.
+    var rates = status.display ? status.display.rates : null
+    if (was && !active && !saverOn && !settings.refresh && rates && rates.length > 0 && status.display.refresh !== rates[rates.length - 1])
+      run(["refresh", String(rates[rates.length - 1])])
+    if (saver.held && Model.saverUndone(active, odNow, saver.overdriveAc, status.asusd === true)) saveSetting(["saver", "held"], false)
     if ((changed || force) && !recheck) {
       applyRefreshMode()
       powerRecheck.restart()
@@ -276,15 +316,31 @@ Item {
     } else {
       // Off on battery with no rate picked: back to the top rate.
       var display = status ? status.display : null
-      if (UPower.onBattery && !settings.refresh && display && display.rates.length > 0)
+      if (UPower.onBattery && !saverOn && !settings.refresh && display && display.rates.length > 0)
         run(["refresh", String(display.rates[display.rates.length - 1])])
     }
     applyRefreshMode()
     schedulePower(false)
   }
 
+  function setSaverIntegrated(on) {
+    saveSetting(["saver", "integrated"], on)
+    applyRefreshMode()
+    schedulePower(false)
+  }
+
   function setScreenSaving(on) {
     saveSetting(["saver", "screen"], on)
+    schedulePower(false)
+  }
+
+  function setSaverKeyboard(on) {
+    saveSetting(["saver", "keyboard"], on)
+    schedulePower(false)
+  }
+
+  function setSaverVisuals(on) {
+    saveSetting(["saver", "visuals"], on)
     schedulePower(false)
   }
 
@@ -503,7 +559,7 @@ Item {
   }
 
   function setRefreshTarget() {
-    var target = Model.refreshTarget(settings.refresh, status ? status.display : null, !UPower.onBattery, settings.saver.enabled)
+    var target = Model.refreshTarget(settings.refresh, status ? status.display : null, !UPower.onBattery, saverOn)
     if (!target || (status && status.display && status.display.refresh === target)) return
     setOptimistic("display.refresh", target)
     run(["refresh", String(target)])
@@ -519,10 +575,25 @@ Item {
   // GPU ------------------------------------------------------------------
 
   // Queue a GPU mode for the next boot. With `restart`, reboot once it is
-  // queued; the panel asks before passing that.
+  // queued; the panel asks before passing that. A switch that asks for the
+  // password runs on its own, since the prompt can wait minutes, and shows
+  // only once it went through: cancelled, nothing changed.
   function setGpuMode(mode, restart) {
-    setOptimistic("gpu.next", mode)
-    run(["gpu", "set", mode].concat(restart ? ["--restart"] : []))
+    var args = ["gpu", "set", mode].concat(restart ? ["--restart"] : [])
+    if (!Model.gpuNeedsRoot(status ? status.gpu : null, mode)) {
+      setOptimistic("gpu.next", mode)
+      run(args)
+      return
+    }
+    if (gpuProc.running) return
+    gpuProc.command = [backend].concat(args)
+    gpuProc.running = true
+  }
+
+  // What the panel's prompt offered: the switch, or first what it needs.
+  function confirmGpuMode(mode) {
+    if (Model.gpuNeedsInstall(status ? status.gpu : null, mode)) run(["gpu", "install"])
+    else setGpuMode(mode, true)
   }
 
   // A switch only takes hold on restart, so the panel asks first. Picking the
@@ -546,6 +617,8 @@ Item {
     if (lastError) list.push({ key: "error", tone: "urgent", icon: "󰀦", text: lastError, dismissable: true })
     var gpu = status ? status.gpu : null
     var gpuNext = gpu ? String(pick("gpu.next", gpu.next)) : ""
+    var gpuFailed = Model.gpuFailedNotice(gpu)
+    if (gpuFailed) list.push(gpuFailed)
     var gpuNotice = Model.gpuNotice(gpu, gpuNext)
     if (gpuNotice) list.push(gpuNotice)
     var batteryGpu = Model.batteryGpuNotice(gpu, gpuNext, UPower.onBattery, settingsLoaded && settings.saver.enabled)
@@ -555,7 +628,7 @@ Item {
     // CPU limit table, so it asks on any model.
     var power = status ? status.power : null
     var speedWants = settingsLoaded && settings.fullSpeed.enabled && speedCapable && !!power && power.helper === "outdated"
-    var helper = Model.powerHelperNotice(power, settingsLoaded && (settings.saver.enabled || settings.powerLimit.enabled || speedWants), speedWants)
+    var helper = Model.powerHelperNotice(power, settingsLoaded && (saverOn || settings.powerLimit.enabled || speedWants), speedWants)
     if (helper) list.push(helper)
     if (updaterItem.notice) list.push(updaterItem.notice)
     return list.filter(function(n) { return dismissed[n.key] !== n.text })
@@ -618,6 +691,23 @@ Item {
   Process {
     id: setupProc
     command: [root.backend, "power", "setup"]
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var message = text.trim()
+        if (message) {
+          root.lastError = message.replace(/^rog-deck: /, "")
+          console.warn("rog-deck: " + message)
+          errorClear.restart()
+        }
+      }
+    }
+    onExited: root.refresh()
+  }
+
+  // A GPU switch that turns Cardwire on or off, with its password prompt.
+  Process {
+    id: gpuProc
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -849,7 +939,7 @@ Item {
       if (root.shell) root.shell.summon(root.pluginId, "{}")
       return "ok"
     }
-    // Switch GPU mode: hybrid or dedicated (the MUX). Opens the panel to
+    // Switch GPU mode: integrated, hybrid or dedicated. Opens the panel to
     // confirm the restart when one is needed.
     function gpu(mode: string): string {
       if (!root.askGpuMode(mode)) return "unknown"

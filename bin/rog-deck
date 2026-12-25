@@ -4,11 +4,11 @@
 Everything goes through interfaces a normal user may touch: asusd on the
 system bus, power-profiles-daemon (via omarchy-powerprofiles-set), logind
 (brightnessctl), sysfs reads and hyprctl. FN-lock calls the user's own
-`fnlock` tool, which carries its own sudoers rule. The one root step goes
-through pkexec: installing the power helper (bin/rog-deck-power) that sets
-CPU power limits, Wi-Fi power save and the CPU's energy preference. The GPU
-switch is asusd's own MUX setting (Hybrid or Dedicated, on the next boot);
-Integrated mode stays Omarchy's (omarchy-device-gpu-hybrid).
+`fnlock` tool, which carries its own sudoers rule. Two root steps go through
+pkexec: installing the power helper (bin/rog-deck-power) that sets CPU power
+limits, Wi-Fi power save and the CPU's energy preference, and switching the
+service behind Integrated GPU mode (Cardwire) on or off for the next boot.
+Hybrid and Dedicated are asusd's own MUX setting.
 
   rog-deck status                          one JSON snapshot of everything the panel shows
   rog-deck profile <name|next|prev>        set the power mode for the current power source
@@ -38,12 +38,15 @@ Integrated mode stays Omarchy's (omarchy-device-gpu-hybrid).
   rog-deck power setup | uninstall         install or remove the root helper and its polkit rule
   rog-deck saver screen <0-4>              panel power savings level (0 off)
   rog-deck saver wifi on|off               Wi-Fi power save
+  rog-deck saver kbd on|off                remember and turn the keyboard light off, or put it back
+  rog-deck saver visuals on|off            remember and turn Hyprland blur, shadows and animations off, or put them back
   rog-deck speed on                        full speed in Balanced on the charger: the CPU's performance energy preference
   rog-deck speed off                       hand it back to power-profiles-daemon's value
 
   rog-deck gpu                             JSON: running mode, mode after restart, choices
-  rog-deck gpu set <hybrid|dedicated> [--restart]
+  rog-deck gpu set <integrated|hybrid|dedicated> [--restart]
   rog-deck gpu restart                     apply a pending GPU switch and reboot
+  rog-deck gpu install                     install Cardwire, which Integrated needs, in a terminal
 
   rog-deck fans                           JSON: every mode's curves
   rog-deck fans set <mode> <cpu|gpu|both> <t:p,...>   8 points, p in percent; turns custom on
@@ -75,15 +78,101 @@ STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/st
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 OMARCHY_PROFILES = os.path.join(STATE_HOME, "omarchy", "powerprofiles")
 KBD_IDLE_FILE = os.path.join(RUNTIME, "rog-deck", "kbd-idle")
+KBD_SAVER_FILE = os.path.join(STATE_HOME, "rog-deck", "saver-kbd")
+VISUALS_HELD = os.path.join(RUNTIME, "rog-deck", "saver-visuals.json")
+VISUAL_OPTIONS = ("decoration:blur:enabled", "decoration:shadow:enabled", "animations:enabled")
 OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
 
 SUPERGFXD_CONF = "/etc/supergfxd.conf"
-# What ROG Deck switches between: the firmware MUX, through asusd. Integrated
-# is not here on purpose. It is supergfxd unloading the NVIDIA driver at boot,
-# which raced Hyprland and froze boots here (ROG Deck 1.2.1); Omarchy's menu
-# owns it. The MUX never unloads a driver: the firmware picks which GPU drives
-# the panel when the laptop starts, and asusd writes the choice on shutdown.
-GPU_MODES = ("hybrid", "dedicated")
+# Hybrid and Dedicated are the firmware MUX, through asusd: the firmware picks
+# which GPU drives the panel when the laptop starts. Integrated is Hybrid with
+# Cardwire running, which answers "no such file" when a program opens the
+# NVIDIA card. No mode ever unloads the driver or takes the card off the bus:
+# supergfxd's Integrated does, under a running desktop, and froze boots here.
+GPU_MODES = ("integrated", "hybrid", "dedicated")
+
+CARDWIRE_PACKAGE = "cardwire-bin"
+CARDWIRE_BIN = "/usr/bin/cardwired"
+CARDWIRE_UNIT = "cardwired.service"
+CARDWIRE_BUS = "org.opengamingcollective.cardwire"
+CARDWIRE_PATH = "/org/opengamingcollective/cardwire"
+CARDWIRE_ENABLED = "/etc/systemd/system/multi-user.target.wants/cardwired.service"
+CARDWIRE_DROPIN = "/etc/systemd/system/cardwired.service.d/rog-deck.conf"
+# Cardwire's mode numbers. Smart hides the card too, except from programs the
+# user let through.
+CARDWIRE_HIDES = (0, 3)
+# The card has to be hidden before the desktop opens it, or not at all: hidden
+# later, the desktop keeps offering programs a GPU they can't open, and
+# Chromium windows stay black. Cardwire 0.12's own unit isn't ordered before
+# the login, quits when /dev/nvidia0 isn't there yet and tries again 5 s
+# later, by then too late. If it can't start in time it stays off, and the
+# laptop is simply in Hybrid.
+CARDWIRE_DROPIN_TEXT = """\
+# Written by ROG Deck for Integrated GPU mode, removed when it is switched off.
+[Unit]
+Before=display-manager.service greetd.service
+
+[Service]
+Restart=no
+TimeoutStartSec=15
+# The device node Cardwire looks for, and runtime power management on every
+# part of the card, so it can power down once nothing uses it.
+ExecStartPre=-+/usr/bin/nvidia-modprobe -c0 -u
+ExecStartPre=-+/bin/sh -c 'for d in /sys/bus/pci/devices/*; do read -r v < "$$d/vendor"; if [ "$$v" = 0x10de ]; then echo auto > "$$d/power/control"; fi; done'
+# Programs that ask for NVIDIA by name get the other GPU's driver.
+ExecStartPost=-+/usr/local/libexec/rog-deck-integrated
+"""
+# Run as root through pkexec. $1 is on or off, $2 the drop-in, $3 "reset" when
+# the last start failed, $4 bin/rog-deck-integrated to install. It only sets up
+# the next boot: a running Cardwire keeps running, and one that isn't is never
+# started under a live desktop. The two files under /etc point into /run,
+# where only an Integrated boot puts anything (see bin/rog-deck-integrated).
+CARDWIRE_SCRIPT = r"""
+set -e
+unit=cardwired.service
+dropins=/etc/systemd/system/$unit.d
+helper=/usr/local/libexec/rog-deck-integrated
+ldconf=/etc/ld.so.conf.d/00-rog-deck-integrated.conf
+vulkan=/etc/vulkan/loader_settings.d/vk_loader_settings.json
+case "$1" in
+on)
+  install -d -m 0700 /etc/cardwire /var/lib/cardwire
+  if [ ! -e /etc/cardwire/cardwire.toml ]; then
+    echo 'experimental_nvidia_block = true' > /etc/cardwire/cardwire.toml
+  fi
+  echo '{"mode": "integrated"}' > /var/lib/cardwire/mode.json
+  install -d -m 0755 "$dropins"
+  printf '%s' "$2" > "$dropins/rog-deck.conf"
+  install -D -m 0755 "$4" "$helper"
+  install -d -m 0755 /etc/ld.so.conf.d "${vulkan%/*}"
+  printf '%s\n' /run/rog-deck-integrated/lib /run/rog-deck-integrated/lib32 > "$ldconf"
+  # Someone's own Vulkan settings (Vulkan Configurator) stay.
+  if [ ! -e "$vulkan" ] && [ ! -L "$vulkan" ]; then
+    ln -s /run/rog-deck-integrated/vk_loader_settings.json "$vulkan"
+  fi
+  systemctl daemon-reload
+  if [ "$3" = reset ]; then
+    systemctl stop $unit
+    systemctl reset-failed $unit 2>/dev/null || true
+  fi
+  systemctl enable $unit
+  ;;
+off)
+  systemctl disable $unit
+  if [ -d /var/lib/cardwire ]; then echo '{"mode": "hybrid"}' > /var/lib/cardwire/mode.json; fi
+  rm -f "$dropins/rog-deck.conf" "$helper" "$ldconf"
+  rmdir "$dropins" 2>/dev/null || true
+  if [ "$(readlink "$vulkan")" = /run/rog-deck-integrated/vk_loader_settings.json ]; then rm -f "$vulkan"; fi
+  ldconfig -X || true
+  systemctl daemon-reload
+  if [ "$3" = reset ]; then
+    systemctl stop $unit
+    systemctl reset-failed $unit 2>/dev/null || true
+  fi
+  ;;
+*) echo "on or off" >&2; exit 2 ;;
+esac
+"""
 
 POWER_HELPER = "/usr/local/libexec/rog-deck-power"
 POWER_RULE = "/etc/polkit-1/rules.d/49-rog-deck-power.rules"
@@ -382,10 +471,15 @@ def armoury_status(objects):
     for path in objects:
         if not path.startswith(prefix):
             continue
+        name = path[len(prefix):]
+        # asusd exposes a read-only dgpu_power_state object whose GetAll logs
+        # three errors on every poll; ROG Deck reads dGPU state from sysfs/Cardwire.
+        if name == "dgpu_power_state":
+            continue
         props = get_all(path, "xyz.ljones.AsusArmoury")
         if not props or "current_value" not in (props.get("AvailableAttrs") or []):
             continue
-        attrs[path[len(prefix):]] = {
+        attrs[name] = {
             "value": props.get("CurrentValue"),
             "values": props.get("PossibleValues") or [],
             "min": props.get("MinValue"),
@@ -400,6 +494,10 @@ def dgpu_status():
         if read(dev + "/vendor") != "0x10de" or not (read(dev + "/class") or "").startswith("0x03"):
             continue
         return {"state": read(dev + "/power/runtime_status") or "unknown", "path": dev}
+    # Hidden by Cardwire, only its daemon can still see whether the card
+    # really powered down.
+    if os.path.lexists(CARDWIRE_ENABLED) and cardwire_power() == "D0":
+        return {"state": "active", "path": None}
     return {"state": "absent", "path": None}
 
 
@@ -416,7 +514,7 @@ def sensors(dgpu):
         watts["igpu"] = round(power / 1e6, 1) if power is not None else None
     # Only ask nvidia-smi while the card is already awake: querying a
     # suspended dGPU would wake it and cost battery.
-    if dgpu["state"] == "active" and shutil.which("nvidia-smi"):
+    if dgpu["state"] == "active" and dgpu["path"] and shutil.which("nvidia-smi"):
         out = run(["nvidia-smi", "--query-gpu=temperature.gpu,power.draw",
                    "--format=csv,noheader,nounits"], timeout=2)
         if out:
@@ -542,7 +640,12 @@ def status():
         "fnlock": fnlock_status(),
         "gpu": gpu_status(),
         "power": power_status(),
-        "saver": {"screen": screen_saving(ppd), "wifi": wifi_powersave()},
+        "saver": {
+            "screen": screen_saving(ppd),
+            "wifi": wifi_powersave(),
+            "kbd": os.path.exists(KBD_SAVER_FILE),
+            "visuals": os.path.exists(VISUALS_HELD),
+        },
         "speed": speed_status(),
     }
 
@@ -1106,6 +1209,123 @@ def speed(args):
         fail("speed on|off")
 
 
+def saver_kbd_off():
+    """Remember the current keyboard brightness and turn it off for battery."""
+    if os.path.exists(KBD_SAVER_FILE):
+        return
+    led = kbd_led()
+    if not led:
+        return
+    current = read_int(led + "/brightness")
+    if current is None:
+        return
+    saved = current
+    # If idle auto-off already dimmed the keyboard, preserve the pre-idle level.
+    idle_raw = read(KBD_IDLE_FILE)
+    if idle_raw:
+        try:
+            saved = int(idle_raw.split()[0])
+        except ValueError:
+            pass
+        clear_idle_file()
+    os.makedirs(os.path.dirname(KBD_SAVER_FILE), exist_ok=True)
+    with open(KBD_SAVER_FILE, "w") as f:
+        f.write("%d\n" % saved)
+    if current > 0:
+        brightnessctl("set", "0")
+        brightnessctl("-s", "set", "0")
+
+
+def saver_kbd_on():
+    """Put back the keyboard brightness remembered by saver_kbd_off."""
+    raw = read(KBD_SAVER_FILE)
+    try:
+        os.remove(KBD_SAVER_FILE)
+    except FileNotFoundError:
+        pass
+    if not raw:
+        return
+    try:
+        saved = int(raw.strip())
+    except ValueError:
+        return
+    clear_idle_file()
+    led = kbd_led()
+    if saved > 0 and led and read_int(led + "/brightness") == 0:
+        brightnessctl("set", str(saved))
+        brightnessctl("-s", "set", str(saved))
+
+
+def apply_visuals(values):
+    """Apply Hyprland visual flags via Lua `hyprctl eval`, falling back to
+    classic `hyprctl --batch keyword` on older Hyprland."""
+    dec_parts = []
+    if "decoration:blur:enabled" in values:
+        dec_parts.append("blur = { enabled = %s }" % ("true" if values["decoration:blur:enabled"] else "false"))
+    if "decoration:shadow:enabled" in values:
+        dec_parts.append("shadow = { enabled = %s }" % ("true" if values["decoration:shadow:enabled"] else "false"))
+    lua_parts = []
+    if dec_parts:
+        lua_parts.append("decoration = { %s }" % ", ".join(dec_parts))
+    if "animations:enabled" in values:
+        lua_parts.append("animations = { enabled = %s }" % ("true" if values["animations:enabled"] else "false"))
+    if not lua_parts:
+        return
+    out = run(["hyprctl", "eval", "hl.config({ %s })" % ", ".join(lua_parts)])
+    if out and "unknown request" not in out.lower():
+        return
+    parts = ["keyword %s %d" % (opt, 1 if val else 0)
+             for opt, val in values.items() if opt in VISUAL_OPTIONS]
+    if parts:
+        act(["hyprctl", "--batch", "; ".join(parts)])
+
+
+def saver_visuals_off():
+    """Remember Hyprland blur, shadows and animations, then turn them off."""
+    if os.path.exists(VISUALS_HELD) or not shutil.which("hyprctl"):
+        return
+    saved = {}
+    for option in VISUAL_OPTIONS:
+        raw = run(["hyprctl", "-j", "getoption", option])
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            if "bool" in data:
+                saved[option] = 1 if data["bool"] else 0
+            elif "int" in data:
+                saved[option] = 1 if data["int"] else 0
+    if not saved:
+        return
+    os.makedirs(os.path.dirname(VISUALS_HELD), exist_ok=True)
+    tmp = VISUALS_HELD + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(saved, f)
+    os.replace(tmp, VISUALS_HELD)
+    apply_visuals({opt: 0 for opt in saved})
+
+
+def saver_visuals_on():
+    """Restore Hyprland visual options saved by saver_visuals_off."""
+    raw = read(VISUALS_HELD)
+    try:
+        os.remove(VISUALS_HELD)
+    except FileNotFoundError:
+        pass
+    if not raw or not shutil.which("hyprctl"):
+        return
+    try:
+        saved = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(saved, dict):
+        return
+    apply_visuals({opt: (1 if val else 0) for opt, val in saved.items() if opt in VISUAL_OPTIONS})
+
+
 def saver(args):
     if len(args) == 2 and args[0] == "screen" and args[1] in "01234" and len(args[1]) == 1:
         # Two writers would undo each other, so power-profiles-daemon's action goes off first.
@@ -1114,8 +1334,12 @@ def saver(args):
         power_helper("panel-power", args[1])
     elif len(args) == 2 and args[0] == "wifi" and args[1] in ("on", "off"):
         power_helper("wifi-powersave", args[1])
+    elif len(args) == 2 and args[0] == "kbd" and args[1] in ("on", "off"):
+        saver_kbd_off() if args[1] == "off" else saver_kbd_on()
+    elif len(args) == 2 and args[0] == "visuals" and args[1] in ("on", "off"):
+        saver_visuals_off() if args[1] == "off" else saver_visuals_on()
     else:
-        fail("saver screen <0-4> | saver wifi on|off")
+        fail("saver screen <0-4> | saver wifi on|off | saver kbd on|off | saver visuals on|off")
 
 
 # ------------------------------------------------------------------- gpu
@@ -1127,11 +1351,18 @@ def nvidia_device():
     return None
 
 
+def other_gpu():
+    """Whether there is a GPU besides the NVIDIA one."""
+    return any((read(dev + "/class") or "").startswith("0x03") and read(dev + "/vendor") != "0x10de"
+               for dev in glob.glob("/sys/bus/pci/devices/*"))
+
+
 def running_gpu_mode():
     """The mode the laptop booted in. A switch only takes hold on restart."""
     dev = nvidia_device()
     driver = os.path.basename(os.readlink(dev + "/driver")) if dev and os.path.islink(dev + "/driver") else None
-    # Gone from the bus, or parked on vfio-pci by supergfxd: Integrated.
+    # Hidden by Cardwire, off in the firmware, or parked on vfio-pci by
+    # supergfxd: Integrated.
     if driver in (None, "vfio-pci"):
         return "integrated"
     # With the MUX on dGPU the NVIDIA card drives the built-in panel itself.
@@ -1167,28 +1398,109 @@ def supergfx_mode():
     return supergfxd_mode() if shutil.which("supergfxctl") else None
 
 
+def nvidia_ports():
+    """The kinds of external port wired to the NVIDIA card, and the ones in use."""
+    dev = nvidia_device()
+    kinds, used = [], []
+    if dev is None:
+        return kinds, used
+    for conn in sorted(glob.glob("/sys/class/drm/card*-*")):
+        if os.path.realpath(conn + "/device/device") != os.path.realpath(dev):
+            continue
+        kind = os.path.basename(conn).split("-")[1]
+        if kind in ("eDP", "LVDS", "Writeback", "Virtual"):
+            continue
+        if kind not in kinds:
+            kinds.append(kind)
+        if read(conn + "/status") == "connected" and kind not in used:
+            used.append(kind)
+    return kinds, used
+
+
+def cardwire_supported():
+    """Whether this kernel runs the kind of BPF program Cardwire hides the card with."""
+    return "bpf" in (read("/sys/kernel/security/lsm") or "").split(",")
+
+
+def cardwire_power():
+    """The NVIDIA card's PCI power state from Cardwire: D0 is on, D3cold is off."""
+    # On a laptop Cardwire numbers the GPU with the panel 0 and the other 1.
+    reply = busctl("call", CARDWIRE_BUS, CARDWIRE_PATH + "/Gpu/1", CARDWIRE_BUS + ".Gpu", "PowerState")
+    data = reply.get("data") if reply else None
+    return str(data[0]).strip() if data else None
+
+
+def cardwire_state():
+    """What Cardwire does now and on the next boot.
+
+    `next`: the next boot hides the NVIDIA card. `failed`: ROG Deck switched
+    it on, but this boot it didn't start or fell back to Hybrid.
+    """
+    state = {"installed": os.path.exists(CARDWIRE_BIN), "next": False, "failed": False}
+    if not state["installed"] or not os.path.lexists(CARDWIRE_ENABLED):
+        return state
+    ours = os.path.exists(CARDWIRE_DROPIN)
+    active = (run(["systemctl", "show", "-p", "ActiveState", "--value", CARDWIRE_UNIT]) or "").strip()
+    if active == "active":
+        reply = busctl("get-property", CARDWIRE_BUS, CARDWIRE_PATH, CARDWIRE_BUS + ".Mode", "Mode")
+        mode = reply.get("data") if reply else None
+        # Someone running Cardwire in Hybrid themselves is just in Hybrid.
+        state["next"] = mode is None or mode in CARDWIRE_HIDES
+        state["failed"] = ours and not state["next"]
+    elif active == "failed":
+        state["failed"] = ours
+    else:
+        state["next"] = True
+    return state
+
+
 def gpu_status():
     mux, mux_queued = armoury_attr("gpu_mux_mode")
     disable, disable_queued = armoury_attr("dgpu_disable")
-    if nvidia_device() is None and mux is None and disable is None:
+    running = running_gpu_mode()
+    hidden = os.path.lexists(CARDWIRE_ENABLED)
+    if nvidia_device() is None and mux is None and disable is None and not hidden:
         return None
     gfx = supergfx_mode()
+    cardwire = cardwire_state()
     mux_next = mux if mux_queued is None else mux_queued
+    # Integrated set up somewhere else: Omarchy's menu (supergfxd), or the
+    # firmware flag that takes the card off the bus. A dgpu_disable=1 that is
+    # only queued is left out: gpu_set drops it before any restart.
+    owner = None
+    if gfx == "Integrated":
+        owner = "omarchy"
+    elif disable == 1 and disable_queued != 0:
+        owner = "firmware"
     if mux_next == 0:
         upcoming = "dedicated"
-    # Integrated comes from Omarchy's menu (supergfxd) or the firmware flag.
-    # A dgpu_disable=1 that is only queued is left out: asusd's shutdown
-    # write of it fails while the NVIDIA driver is loaded.
-    elif gfx == "Integrated" or (disable == 1 and disable_queued != 0):
+    elif owner or cardwire["next"]:
         upcoming = "integrated"
     else:
         upcoming = "hybrid"
-    running = running_gpu_mode()
-    # The switch is offered only where the MUX exists and Integrated is out
-    # of the way: from Integrated, Omarchy's menu brings the laptop back to
-    # Hybrid first, and that is a reboot of its own.
-    modes = list(GPU_MODES) if mux is not None and "integrated" not in (running, upcoming) else []
-    return {"mode": running, "next": upcoming, "modes": modes, "restart": running != upcoming}
+    modes = []
+    # From someone else's Integrated, the way back is theirs too.
+    if not owner:
+        # Integrated needs a second GPU to run on, and a kernel Cardwire runs on.
+        if (mux is not None or other_gpu()) and (cardwire["installed"] or cardwire_supported()):
+            modes.append("integrated")
+        modes.append("hybrid")
+        if mux is not None:
+            modes.append("dedicated")
+    ports, screens = nvidia_ports()
+    return {"mode": running, "next": upcoming, "modes": modes if len(modes) > 1 else [],
+            "restart": running != upcoming, "owner": owner,
+            # Integrated needs Cardwire, and picking or leaving it needs root.
+            "needsSetup": not cardwire["installed"],
+            "needsRoot": cardwire["next"] or cardwire["failed"],
+            "failed": cardwire["failed"],
+            "ports": ports, "screens": screens}
+
+
+OWNER_HINTS = {
+    "omarchy": "Integrated mode is on: switch back to Hybrid from the Omarchy menu (Trigger, Hardware) first",
+    "firmware": "the NVIDIA GPU is switched off in the firmware: run `asusctl armoury set dgpu_disable 0` and restart first",
+}
 
 
 def gpu_set(target, restart=False):
@@ -1196,16 +1508,33 @@ def gpu_set(target, restart=False):
     if not info:
         fail("this laptop has no switchable GPU")
     if target not in info["modes"]:
-        if "integrated" in (info["mode"], info["next"]):
-            fail("Integrated mode is on: switch back to Hybrid from the Omarchy menu (Trigger, Hardware) first")
-        fail("%s mode is not available here" % target)
+        fail(OWNER_HINTS.get(info["owner"]) or "%s mode is not available here" % target)
+
+    # 1. Cardwire, first because it asks for the password: cancelled there,
+    # nothing has changed yet.
+    cardwire = cardwire_state()
+    reset = "reset" if cardwire["failed"] else ""
+    if target == "integrated" and not cardwire["next"]:
+        if not cardwire["installed"]:
+            fail("Integrated mode needs Cardwire: install %s from the AUR first" % CARDWIRE_PACKAGE)
+        root_script(CARDWIRE_SCRIPT, ["on", CARDWIRE_DROPIN_TEXT, reset,
+                                      os.path.join(PLUGIN_DIR, "bin", "rog-deck-integrated")], "the GPU switch")
+    elif target != "integrated" and (cardwire["next"] or cardwire["failed"]):
+        root_script(CARDWIRE_SCRIPT, ["off", "", reset], "the GPU switch")
+
+    # 2. A firmware switch-off queued elsewhere (ROG Control Center) is
+    # dropped. asusd 6.5 writes it while the desktop still holds the NVIDIA
+    # driver, which hangs the restart (asusctl issue 399).
+    if armoury_attr("dgpu_disable")[1] == 1:
+        act(["asusctl", "armoury", "set", "dgpu_disable", "0"])
+
+    # 3. The MUX through asusd, the same as `asusctl armoury set
+    # gpu_mux_mode`: 0 hands the panel to the NVIDIA GPU, 1 to the AMD one.
+    # asusd queues it and the firmware takes it on the next boot. Picking the
+    # mode already running cancels a queued switch.
     mux, mux_queued = armoury_attr("gpu_mux_mode")
-    # The MUX through asusd, the same as `asusctl armoury set gpu_mux_mode`:
-    # 0 hands the panel to the NVIDIA GPU, 1 to the AMD one. asusd queues it
-    # and the firmware takes it on the next boot. Picking the mode already
-    # running cancels a queued switch.
     want_mux = 0 if target == "dedicated" else 1
-    if (mux if mux_queued is None else mux_queued) != want_mux:
+    if mux is not None and (mux if mux_queued is None else mux_queued) != want_mux:
         act(["asusctl", "armoury", "set", "gpu_mux_mode", str(want_mux)])
 
     info = gpu_status()
@@ -1214,6 +1543,20 @@ def gpu_set(target, restart=False):
     print(json.dumps(info, separators=(",", ":")))
     if restart and info["restart"]:
         gpu_restart()
+
+
+def gpu_install():
+    """Install Cardwire from the AUR in a terminal, the way Omarchy installs AUR packages."""
+    if os.path.exists(CARDWIRE_BIN):
+        return
+    launcher = os.path.join(OMARCHY_PATH, "bin", "omarchy-launch-floating-terminal-with-presentation")
+    if not os.access(launcher, os.X_OK):
+        fail("install %s from the AUR, then pick Integrated again" % CARDWIRE_PACKAGE)
+    try:
+        subprocess.Popen([launcher, "omarchy-pkg-aur-add " + CARDWIRE_PACKAGE], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        fail("could not open a terminal: %s" % error)
 
 
 def gpu_restart():
@@ -1240,8 +1583,10 @@ def gpu(args):
         gpu_set(args[1], restart=len(args) == 3)
     elif args == ["restart"]:
         gpu_restart()
+    elif args == ["install"]:
+        gpu_install()
     else:
-        fail("gpu | gpu set <%s> [--restart] | gpu restart" % "|".join(GPU_MODES))
+        fail("gpu | gpu set <%s> [--restart] | gpu restart | gpu install" % "|".join(GPU_MODES))
 
 
 # ------------------------------------------------------------------ fans

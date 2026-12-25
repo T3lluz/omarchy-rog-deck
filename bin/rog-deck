@@ -645,6 +645,7 @@ def status():
             "wifi": wifi_powersave(),
             "kbd": os.path.exists(KBD_SAVER_FILE),
             "visuals": os.path.exists(VISUALS_HELD),
+            "visualsOff": visuals_off(),
         },
         "speed": speed_status(),
     }
@@ -1280,24 +1281,74 @@ def apply_visuals(values):
         act(["hyprctl", "--batch", "; ".join(parts)])
 
 
+def read_visual_option(option):
+    raw = run(["hyprctl", "-j", "getoption", option])
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        if "bool" in data:
+            return 1 if data["bool"] else 0
+        if "int" in data:
+            return 1 if data["int"] else 0
+    return None
+
+
+def visuals_off():
+    """Whether held Hyprland visual options are currently off.
+
+    Only queries hyprctl while Battery saver holds visuals (so zero cost on AC),
+    allowing Service.qml to re-apply them if hyprmoncfgd reloads Hyprland.
+    """
+    if not os.path.exists(VISUALS_HELD) or not shutil.which("hyprctl"):
+        return False
+    raw = read(VISUALS_HELD)
+    try:
+        saved = json.loads(raw) if raw else {}
+    except ValueError:
+        saved = {}
+    options = [opt for opt in (saved.keys() if isinstance(saved, dict) and saved else VISUAL_OPTIONS)
+               if opt in VISUAL_OPTIONS]
+    if not options:
+        return False
+    seen = False
+    for option in options:
+        val = read_visual_option(option)
+        if val is None:
+            continue
+        seen = True
+        if val != 0:
+            return False
+    return seen
+
+
 def saver_visuals_off():
-    """Remember Hyprland blur, shadows and animations, then turn them off."""
-    if os.path.exists(VISUALS_HELD) or not shutil.which("hyprctl"):
+    """Remember Hyprland blur, shadows and animations, then turn them off.
+
+    If already held (for example after hyprmoncfgd reloads Hyprland), keep the
+    original saved AC values and re-apply the disabled state.
+    """
+    if not shutil.which("hyprctl"):
+        return
+    if os.path.exists(VISUALS_HELD):
+        raw = read(VISUALS_HELD)
+        try:
+            saved = json.loads(raw) if raw else {}
+        except ValueError:
+            saved = {}
+        options = [opt for opt in (saved.keys() if isinstance(saved, dict) and saved else VISUAL_OPTIONS)
+                   if opt in VISUAL_OPTIONS]
+        if options:
+            apply_visuals({opt: 0 for opt in options})
         return
     saved = {}
     for option in VISUAL_OPTIONS:
-        raw = run(["hyprctl", "-j", "getoption", option])
-        if not raw:
-            continue
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            if "bool" in data:
-                saved[option] = 1 if data["bool"] else 0
-            elif "int" in data:
-                saved[option] = 1 if data["int"] else 0
+        val = read_visual_option(option)
+        if val is not None:
+            saved[option] = val
     if not saved:
         return
     os.makedirs(os.path.dirname(VISUALS_HELD), exist_ok=True)

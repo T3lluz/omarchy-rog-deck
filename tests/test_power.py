@@ -326,25 +326,36 @@ class SaverExtras(unittest.TestCase):
             backend.act = fake_act
             backend.shutil = FakeShutil
             try:
+                # Not held on AC: visuals_off() returns False without calling hyprctl.
+                self.assertFalse(backend.visuals_off())
                 backend.saver(["visuals", "off"])
                 self.assertTrue(os.path.exists(backend.VISUALS_HELD))
                 self.assertEqual(len(evals), 1)
                 self.assertIn("blur = { enabled = false }", evals[0])
                 self.assertIn("animations = { enabled = false }", evals[0])
                 self.assertEqual(batches, [])
-                # Second off is a no-op so saved values aren't overwritten with zeros.
+                # Simulate Hyprland options now disabled.
+                for k in current:
+                    current[k] = 0
+                self.assertTrue(backend.visuals_off())
+                # Simulate hyprmoncfgd reloading looknfeel.lua (blur/anim back to 1).
+                current["decoration:blur:enabled"] = 1
+                current["animations:enabled"] = 1
+                self.assertFalse(backend.visuals_off())
+                # Re-running off re-applies false WITHOUT overwriting the original saved AC state.
                 backend.saver(["visuals", "off"])
-                self.assertEqual(len(evals), 1)
-                # Restore writes back exact saved values (shadow stays false, blur/anim back to true).
+                self.assertEqual(len(evals), 2)
+                self.assertIn("blur = { enabled = false }", evals[1])
+                # Restore writes back exact original saved values (shadow stays false, blur/anim back to true).
                 backend.saver(["visuals", "on"])
                 self.assertFalse(os.path.exists(backend.VISUALS_HELD))
-                self.assertEqual(len(evals), 2)
-                self.assertIn("blur = { enabled = true }", evals[1])
-                self.assertIn("shadow = { enabled = false }", evals[1])
-                self.assertIn("animations = { enabled = true }", evals[1])
+                self.assertEqual(len(evals), 3)
+                self.assertIn("blur = { enabled = true }", evals[2])
+                self.assertIn("shadow = { enabled = false }", evals[2])
+                self.assertIn("animations = { enabled = true }", evals[2])
                 # Restoring when nothing is held does nothing.
                 backend.saver(["visuals", "on"])
-                self.assertEqual(len(evals), 2)
+                self.assertEqual(len(evals), 3)
             finally:
                 for n, v in saved_attrs.items():
                     setattr(backend, n, v)

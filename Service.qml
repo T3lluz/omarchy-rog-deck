@@ -188,6 +188,11 @@ Item {
     if (saverActive && settings.saver.enabled && settings.saver.wifi
         && status.power && status.power.helper === "ok" && wifi === false)
       run(["saver", "wifi", "on"])
+    // hyprmoncfgd (or a manual hyprctl reload) reloads looknfeel.lua and puts
+    // blur/shadows/animations back; re-apply while Battery saver holds them.
+    if (saverActive && settings.saver.visuals && status.saver
+        && status.saver.visuals && !status.saver.visualsOff)
+      run(["saver", "visuals", "off"])
   }
 
   // ---------------------------------------------- battery saver, CPU limit
@@ -260,8 +265,9 @@ Item {
     if (kbdWant && !kbdHeld) run(["saver", "kbd", "off"])
     else if (!kbdWant && kbdHeld) run(["saver", "kbd", "on"])
     var visualsHeld = !!(status.saver && status.saver.visuals)
+    var visualsOff = !!(status.saver && status.saver.visualsOff)
     var visualsWant = active && saver.visuals === true
-    if (visualsWant && !visualsHeld) run(["saver", "visuals", "off"])
+    if (visualsWant && (!visualsHeld || !visualsOff)) run(["saver", "visuals", "off"])
     else if (!visualsWant && visualsHeld) run(["saver", "visuals", "on"])
     // Off with no rate picked: 60 Hz was the saver's, so back to the top.
     var rates = status.display ? status.display.rates : null

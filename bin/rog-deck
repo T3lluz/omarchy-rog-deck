@@ -39,7 +39,6 @@ Hybrid and Dedicated are asusd's own MUX setting.
   rog-deck saver screen <0-4>              panel power savings level (0 off)
   rog-deck saver wifi on|off               Wi-Fi power save
   rog-deck saver kbd on|off                remember and turn the keyboard light off, or put it back
-  rog-deck saver visuals on|off            remember and turn Hyprland blur, shadows and animations off, or put them back
   rog-deck speed on                        full speed in Balanced on the charger: the CPU's performance energy preference
   rog-deck speed off                       hand it back to power-profiles-daemon's value
 
@@ -79,8 +78,6 @@ RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 OMARCHY_PROFILES = os.path.join(STATE_HOME, "omarchy", "powerprofiles")
 KBD_IDLE_FILE = os.path.join(RUNTIME, "rog-deck", "kbd-idle")
 KBD_SAVER_FILE = os.path.join(STATE_HOME, "rog-deck", "saver-kbd")
-VISUALS_HELD = os.path.join(RUNTIME, "rog-deck", "saver-visuals.json")
-VISUAL_OPTIONS = ("decoration:blur:enabled", "decoration:shadow:enabled", "animations:enabled")
 OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
 
 SUPERGFXD_CONF = "/etc/supergfxd.conf"
@@ -644,8 +641,6 @@ def status():
             "screen": screen_saving(ppd),
             "wifi": wifi_powersave(),
             "kbd": os.path.exists(KBD_SAVER_FILE),
-            "visuals": os.path.exists(VISUALS_HELD),
-            "visualsOff": visuals_off(),
         },
         "speed": speed_status(),
     }
@@ -1257,126 +1252,6 @@ def saver_kbd_on():
         brightnessctl("-s", "set", str(saved))
 
 
-def apply_visuals(values):
-    """Apply Hyprland visual flags via Lua `hyprctl eval`, falling back to
-    classic `hyprctl --batch keyword` on older Hyprland."""
-    dec_parts = []
-    if "decoration:blur:enabled" in values:
-        dec_parts.append("blur = { enabled = %s }" % ("true" if values["decoration:blur:enabled"] else "false"))
-    if "decoration:shadow:enabled" in values:
-        dec_parts.append("shadow = { enabled = %s }" % ("true" if values["decoration:shadow:enabled"] else "false"))
-    lua_parts = []
-    if dec_parts:
-        lua_parts.append("decoration = { %s }" % ", ".join(dec_parts))
-    if "animations:enabled" in values:
-        lua_parts.append("animations = { enabled = %s }" % ("true" if values["animations:enabled"] else "false"))
-    if not lua_parts:
-        return
-    out = run(["hyprctl", "eval", "hl.config({ %s })" % ", ".join(lua_parts)])
-    if out and "unknown request" not in out.lower():
-        return
-    parts = ["keyword %s %d" % (opt, 1 if val else 0)
-             for opt, val in values.items() if opt in VISUAL_OPTIONS]
-    if parts:
-        act(["hyprctl", "--batch", "; ".join(parts)])
-
-
-def read_visual_option(option):
-    raw = run(["hyprctl", "-j", "getoption", option])
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    if isinstance(data, dict):
-        if "bool" in data:
-            return 1 if data["bool"] else 0
-        if "int" in data:
-            return 1 if data["int"] else 0
-    return None
-
-
-def visuals_off():
-    """Whether held Hyprland visual options are currently off.
-
-    Only queries hyprctl while Battery saver holds visuals (so zero cost on AC),
-    allowing Service.qml to re-apply them if hyprmoncfgd reloads Hyprland.
-    """
-    if not os.path.exists(VISUALS_HELD) or not shutil.which("hyprctl"):
-        return False
-    raw = read(VISUALS_HELD)
-    try:
-        saved = json.loads(raw) if raw else {}
-    except ValueError:
-        saved = {}
-    options = [opt for opt in (saved.keys() if isinstance(saved, dict) and saved else VISUAL_OPTIONS)
-               if opt in VISUAL_OPTIONS]
-    if not options:
-        return False
-    seen = False
-    for option in options:
-        val = read_visual_option(option)
-        if val is None:
-            continue
-        seen = True
-        if val != 0:
-            return False
-    return seen
-
-
-def saver_visuals_off():
-    """Remember Hyprland blur, shadows and animations, then turn them off.
-
-    If already held (for example after hyprmoncfgd reloads Hyprland), keep the
-    original saved AC values and re-apply the disabled state.
-    """
-    if not shutil.which("hyprctl"):
-        return
-    if os.path.exists(VISUALS_HELD):
-        raw = read(VISUALS_HELD)
-        try:
-            saved = json.loads(raw) if raw else {}
-        except ValueError:
-            saved = {}
-        options = [opt for opt in (saved.keys() if isinstance(saved, dict) and saved else VISUAL_OPTIONS)
-                   if opt in VISUAL_OPTIONS]
-        if options:
-            apply_visuals({opt: 0 for opt in options})
-        return
-    saved = {}
-    for option in VISUAL_OPTIONS:
-        val = read_visual_option(option)
-        if val is not None:
-            saved[option] = val
-    if not saved:
-        return
-    os.makedirs(os.path.dirname(VISUALS_HELD), exist_ok=True)
-    tmp = VISUALS_HELD + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(saved, f)
-    os.replace(tmp, VISUALS_HELD)
-    apply_visuals({opt: 0 for opt in saved})
-
-
-def saver_visuals_on():
-    """Restore Hyprland visual options saved by saver_visuals_off."""
-    raw = read(VISUALS_HELD)
-    try:
-        os.remove(VISUALS_HELD)
-    except FileNotFoundError:
-        pass
-    if not raw or not shutil.which("hyprctl"):
-        return
-    try:
-        saved = json.loads(raw)
-    except ValueError:
-        return
-    if not isinstance(saved, dict):
-        return
-    apply_visuals({opt: (1 if val else 0) for opt, val in saved.items() if opt in VISUAL_OPTIONS})
-
-
 def saver(args):
     if len(args) == 2 and args[0] == "screen" and args[1] in "01234" and len(args[1]) == 1:
         # Two writers would undo each other, so power-profiles-daemon's action goes off first.
@@ -1387,10 +1262,8 @@ def saver(args):
         power_helper("wifi-powersave", args[1])
     elif len(args) == 2 and args[0] == "kbd" and args[1] in ("on", "off"):
         saver_kbd_off() if args[1] == "off" else saver_kbd_on()
-    elif len(args) == 2 and args[0] == "visuals" and args[1] in ("on", "off"):
-        saver_visuals_off() if args[1] == "off" else saver_visuals_on()
     else:
-        fail("saver screen <0-4> | saver wifi on|off | saver kbd on|off | saver visuals on|off")
+        fail("saver screen <0-4> | saver wifi on|off | saver kbd on|off")
 
 
 # ------------------------------------------------------------------- gpu

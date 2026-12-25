@@ -372,7 +372,7 @@ assert.deepStrictEqual(Model.saverOverdrive(false, 0, 0), { set: null })
 assert.deepStrictEqual(Model.saverOverdrive(false, 1, 1), { set: null })
 assert.deepStrictEqual(Model.saverOverdrive(false, 0, null), { set: null })
 assert.deepStrictEqual(Model.saverOverdrive(true, null, 1), { set: null })
-assert.deepStrictEqual(Model.defaultSettings().saver, { enabled: false, screen: true, wifi: true, keyboard: false, visuals: false, overdriveAc: null, integrated: true, held: false })
+assert.deepStrictEqual(Model.defaultSettings().saver, { enabled: false, screen: true, wifi: true, keyboard: false, overdriveAc: null, integrated: true, held: false })
 const saved = Model.mergeSettings('{"saver":{"enabled":true,"overdriveAc":1},"powerLimit":{"enabled":true,"watts":20}}')
 assert.strictEqual(saved.saver.enabled, true)
 assert.strictEqual(saved.saver.overdriveAc, 1)
@@ -411,9 +411,7 @@ assert.ok(/because the GPU mode is Integrated/.test(Model.saverHint({ enabled: f
 assert.ok(!/Wi-Fi/.test(Model.saverHint({ enabled: false, wifi: true }, true)), "Integrated leaves Wi-Fi alone")
 assert.ok(/Wi-Fi power save/.test(Model.saverHint({ enabled: true, wifi: true }, true)))
 assert.ok(/keyboard light off/.test(Model.saverHint({ enabled: true, wifi: true, keyboard: true }, true)))
-assert.ok(/blur and animations off/.test(Model.saverHint({ enabled: true, wifi: true, visuals: true }, true)))
 assert.strictEqual(Model.actionKind(["saver", "kbd", "off"]), "saver kbd")
-assert.strictEqual(Model.actionKind(["saver", "visuals", "off"]), "saver visuals")
 
 // CPU limit: the GA402NV's ranges on battery and on the charger
 const dc = { spl: [15, 35], sppt: [25, 35], fppt: [35, 65] }

@@ -69,7 +69,7 @@ function actionKind(args) {
   if (cmd === "kbd" && sub === "brightness") return "kbd brightness"
   if (cmd === "power" && (sub === "limit" || sub === "off")) return "power limit"
   if (cmd === "speed" || cmd === "profile" || cmd === "refresh" || cmd === "fnlock" || cmd === "gpu") return cmd
-  if (cmd === "saver" && (sub === "screen" || sub === "wifi" || sub === "kbd" || sub === "visuals")) return "saver " + sub
+  if (cmd === "saver" && (sub === "screen" || sub === "wifi" || sub === "kbd")) return "saver " + sub
   if (cmd === "anime" && (sub === "on" || sub === "off")) return "anime power"
   if (cmd === "anime" && sub === "brightness") return "anime brightness"
   if (cmd === "battery" && sub === "limit") return "battery limit"
@@ -197,13 +197,13 @@ function defaultSettings() {
     fnlock: null,
     refresh: null,
     // Battery saver: on battery, 60 Hz, panel overdrive off, panel power
-    // saving and Wi-Fi power save, plus optional keyboard light off and
-    // Hyprland blur/shadows/animations off. overdriveAc is the overdrive
-    // choice made on the charger, put back when it returns.
+    // saving and Wi-Fi power save, plus optional keyboard light off.
+    // overdriveAc is the overdrive choice made on the charger, put back when
+    // it returns.
     // integrated: also hold it in Integrated GPU mode with the switch off.
     // held: it was holding when last seen, so what it changed can be put
     // back after a shell restart or a restart into another GPU mode.
-    saver: { enabled: false, screen: true, wifi: true, keyboard: false, visuals: false, overdriveAc: null, integrated: true, held: false },
+    saver: { enabled: false, screen: true, wifi: true, keyboard: false, overdriveAc: null, integrated: true, held: false },
     // Silent's CPU limit in watts, applied only while Silent is active.
     powerLimit: { enabled: false, watts: 15 },
     // Full speed on the charger in Balanced: the CPU's performance energy
@@ -397,7 +397,6 @@ function overdriveToRemember(current, remembered, sawStart) {
 function saverHint(saver, active) {
   var parts = ["60 Hz", "panel overdrive off", "screen power saving"]
   if (saver && saver.keyboard) parts.push("keyboard light off")
-  if (saver && saver.visuals) parts.push("blur and animations off")
   var does = parts.join(", ")
   if (active && !saver.enabled) return "On now because the GPU mode is Integrated: " + does
   return "On battery: " + does + (saver.wifi ? ", Wi-Fi power save" : "") + ". All back when plugged in"

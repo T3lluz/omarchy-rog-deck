@@ -112,19 +112,6 @@ Column {
     onToggled: drawer.service.setSaverKeyboard(!checked)
   }
 
-  SwitchRow {
-    width: parent.width
-    visible: !!drawer.service && drawer.service.saverOn
-    icon: ""
-    label: "Blur and animations off"
-    hint: "Turns off Hyprland blur, shadows and animations on battery"
-    checked: !!drawer.saver.visuals
-    foreground: drawer.host.fg
-    accent: drawer.tone
-    fontFamily: drawer.host.fontFamily
-    onToggled: drawer.service.setSaverVisuals(!checked)
-  }
-
   RoomPicks {
     host: drawer.host
     tone: drawer.tone
